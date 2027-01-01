@@ -25,10 +25,11 @@ object ModelManager {
             if (out.exists() && stamp.exists() && stamp.readText() == version.toString()) continue
             progress(name)
             val tmp = File(dir(c), "$name.tmp")
-            c.assets.open("models/$name.gz").use { raw ->
-                GZIPInputStream(raw.buffered(1 shl 16), 1 shl 16).use { gz ->
-                    tmp.outputStream().buffered(1 shl 16).use { gz.copyTo(it, 1 shl 16) }
-                }
+            // The build tools unpack a .gz asset and drop the extension; accept both forms.
+            val plain = runCatching { c.assets.open("models/$name") }.getOrNull()
+            val input = plain ?: GZIPInputStream(c.assets.open("models/$name.gz").buffered(1 shl 16), 1 shl 16)
+            input.use { src ->
+                tmp.outputStream().buffered(1 shl 16).use { src.copyTo(it, 1 shl 16) }
             }
             out.delete()
             if (!tmp.renameTo(out)) throw IllegalStateException("cannot write $out")
