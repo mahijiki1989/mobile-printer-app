@@ -68,10 +68,9 @@ object AsrEngine {
     @Volatile var debugWav: String? = null
 
     /** Whether [listener]'s dictation is running (recording or writing its last words). */
-    fun isBusy(listener: DictationListener): Boolean = current?.l === listener || GoogleSpeech.isBusy(listener)
+    fun isBusy(listener: DictationListener): Boolean = current?.l === listener
 
-    fun isRecording(listener: DictationListener): Boolean =
-        current?.let { it.l === listener && it.active } == true || GoogleSpeech.isRecording(listener)
+    fun isRecording(listener: DictationListener): Boolean = current?.let { it.l === listener && it.active } == true
 
     private fun codesFor(mode: LangMode) = when (mode) {
         LangMode.HINDI -> listOf("hi")
@@ -121,12 +120,6 @@ object AsrEngine {
 
     /** Starts listening for [listener]. A running dictation is stopped first (its text is still delivered). */
     fun start(ctx: Context, mode: LangMode, listener: DictationListener) {
-        if (Prefs.useGoogle(ctx)) {
-            stop(); GoogleSpeech.cancel(null)
-            GoogleSpeech.start(ctx, mode, listener)
-            return
-        }
-        GoogleSpeech.cancel(null)
         val my = ++gen
         val app = ctx.applicationContext
         val cur = current
@@ -146,7 +139,6 @@ object AsrEngine {
 
     /** Stops [listener]'s dictation (or any, with null): the last words are still written. */
     fun stop(listener: DictationListener? = null) {
-        GoogleSpeech.stop(listener)
         val cur = current ?: return
         if (listener != null && cur.l !== listener) return
         gen++
@@ -155,7 +147,6 @@ object AsrEngine {
 
     /** Stops [listener]'s dictation and drops what it has not written yet. */
     fun cancel(listener: DictationListener? = null) {
-        GoogleSpeech.cancel(listener)
         val cur = current ?: return
         if (listener != null && cur.l !== listener) return
         gen++

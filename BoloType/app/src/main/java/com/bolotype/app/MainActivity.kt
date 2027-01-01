@@ -99,31 +99,6 @@ class MainActivity : Activity() {
         langCard.addView(note("Auto: Hindi ya English khud pehchaanta hai. Hinglish ke liye हिंदी chuno — English words English mein hi likhe jaate hain."))
         rows.add { drawLang() }
 
-        // Engine
-        val engCard = card("⚙️  Engine")
-        val engRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        engCard.addView(engRow)
-        engCard.addView(note("TinyASR: poora offline, phone ke andar. Google: phone ka Google speech (Hindi offline pack ho to bina internet, warna internet chahiye)."))
-        rows.add {
-            engRow.removeAllViews()
-            val g = Prefs.useGoogle(this)
-            for ((label, google) in listOf("TinyASR (offline)" to false, "Google" to true)) {
-                engRow.addView(Button(this).apply {
-                    text = label
-                    isAllCaps = false
-                    textSize = 14f
-                    setTextColor(Color.WHITE)
-                    background = getDrawable(if (g == google) R.drawable.btn_bg else R.drawable.key_bg)
-                    stateListAnimator = null
-                    minWidth = 0
-                    setOnClickListener {
-                        if (google && !GoogleSpeech.available(this@MainActivity)) toast("Google speech is phone mein nahi mila")
-                        Prefs.setUseGoogle(this@MainActivity, google); refresh()
-                    }
-                }, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(6) })
-            }
-        }
-
         // Try it
         val test = card("🎤  Yahan try karo")
         val tr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
