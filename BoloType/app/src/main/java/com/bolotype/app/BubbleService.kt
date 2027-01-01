@@ -150,25 +150,7 @@ class BubbleService : Service() {
         wm.addView(b, bubbleParams)
         bubble = b
 
-        val pv = TextView(this).apply {
-            textSize = 16f
-            setTextColor(Color.WHITE)
-            maxLines = 4
-            setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
-            background = GradientDrawable().apply { cornerRadius = dp(16f).toFloat(); setColor(0xEE1C1633.toInt()) }
-            visibility = View.GONE
-        }
-        pv.maxWidth = (resources.displayMetrics.widthPixels * 0.92f).toInt()
-        previewParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
-            flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            // Android 12+ lets touches pass through another app's overlay only if it is at most 80% opaque.
-            alpha = 0.8f
-        }
-        wm.addView(pv, previewParams)
-        preview = pv
+        // No text next to the bubble: the words go only into the app's text field.
     }
 
     private fun idleBg() = GradientDrawable(
