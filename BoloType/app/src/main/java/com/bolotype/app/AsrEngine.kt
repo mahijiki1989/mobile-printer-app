@@ -16,6 +16,8 @@ import kotlin.math.sqrt
 /** Receives a dictation's results, on the main thread. */
 interface DictationListener {
     fun onListening(listening: Boolean) {}
+    /** The mic is off and the last words are being written. */
+    fun onProcessing() {}
     /** Text that is not final yet: show it (replaces the previous partial). "" clears it. */
     fun onPartial(text: String) {}
     /** Final text to insert. [joinFirst]: glue it to the text before, without a space. */
@@ -23,94 +25,131 @@ interface DictationListener {
     fun onLanguage(code: String) {}
     fun onLevel(level: Float) {}
     fun onError(message: String) {}
+    /** Always the last call of a dictation, also after cancel or an error. */
     fun onEnd() {}
 }
 
 /**
- * The offline recognizer: loads the TinyASR Hindi + English models once and runs one dictation at a time.
- * All native calls run on one thread, pinned to the fast CPU cores.
+ * The offline recognizer (TinyASR Hindi + English). One dictation at a time; a new one starts only after the previous
+ * one has finished. Recording starts at once: the audio waits in the native thread's queue while a model loads.
+ * All native calls run on one thread, pinned to the fast CPU cores. Public functions: main thread only.
  */
 object AsrEngine {
     private const val TAG = "BoloAsr"
     private const val RATE = 16000
     private const val CHUNK = 1600 // 100 ms
 
+    /** Auto-stop: this long quiet after speech, or this long with no speech at all. */
+    private const val SILENCE_AFTER_SPEECH = RATE * 6
+    private const val SILENCE_NO_SPEECH = RATE * 9
+    private const val MAX_LEN = RATE * 300
+    private const val VOICE_RMS = 0.008f
+
     private val main = Handler(Looper.getMainLooper())
     private val exec = Executors.newSingleThreadExecutor { r ->
         Thread(r, "bolo-asr").apply { priority = Thread.MAX_PRIORITY }
     }
 
+    // native-thread state
     private val models = HashMap<String, Long>()
     private var lid = 0L
+    private var lidTried = false
+    private var threads = 0
 
+    /** True once at least one model is loaded. */
     @Volatile var ready = false; private set
-    @Volatile private var loading = false
-    private val waiters = ArrayList<(Boolean, String?) -> Unit>()
 
-    @Volatile private var current: Dictation? = null
+    // main-thread state
+    private var current: Dictation? = null
+    private var gen = 0
 
     /** Test hook (set only by the debug build's receiver): a 16 kHz mono 16-bit WAV played in place of the mic. */
     @Volatile var debugWav: String? = null
 
-    val isListening: Boolean get() = current?.active == true
+    /** Whether [listener]'s dictation is running (recording or writing its last words). */
+    fun isBusy(listener: DictationListener): Boolean = current?.l === listener
 
-    /** Loads the models if needed; [done] runs on the main thread with (ok, error). */
-    fun ensureLoaded(ctx: Context, progress: ((String) -> Unit)? = null, done: (Boolean, String?) -> Unit) {
-        if (ready) { done(true, null); return }
-        synchronized(waiters) {
-            waiters.add(done)
-            if (loading) return
-            loading = true
-        }
+    fun isRecording(listener: DictationListener): Boolean = current?.let { it.l === listener && it.active } == true
+
+    private fun codesFor(mode: LangMode) = when (mode) {
+        LangMode.HINDI -> listOf("hi")
+        LangMode.ENGLISH -> listOf("en")
+        LangMode.AUTO -> listOf("hi", "en")
+    }
+
+    /** Loads the models for [mode] in the background; [done] runs on the main thread with (ok, error). */
+    fun preload(ctx: Context, mode: LangMode, progress: ((String) -> Unit)? = null, done: ((Boolean, String?) -> Unit)? = null) {
         val app = ctx.applicationContext
         exec.execute {
-            var err: String? = null
-            try {
-                val t0 = System.currentTimeMillis()
-                ModelManager.prepare(app) { name -> main.post { progress?.invoke("Unpacking $name…") } }
-                main.post { progress?.invoke("Loading models…") }
-                val threads = NativeAsr.pinFastCores().coerceAtLeast(1)
-                val vad = ModelManager.file(app, ModelManager.VAD).absolutePath
-                for ((code, name) in listOf("hi" to ModelManager.HINDI, "en" to ModelManager.ENGLISH)) {
-                    val m = NativeAsr.loadModel(ModelManager.file(app, name).absolutePath, vad)
-                    if (m == 0L) throw IllegalStateException("$name: ${NativeAsr.lastError()}")
-                    NativeAsr.setThreads(m, threads)
-                    models[code] = m
-                    Log.i(TAG, "loaded $name langs=${NativeAsr.modelLangs(m)}")
-                }
-                val lidBytes = ModelManager.file(app, ModelManager.LID).readBytes()
-                val vadBytes = ModelManager.file(app, ModelManager.VAD).readBytes()
-                lid = NativeAsr.lidLoad(lidBytes, vadBytes, threads)
-                if (lid == 0L) Log.w(TAG, "tinylid failed to load: auto-detect off")
-                ready = true
-                Log.i(TAG, "ready in ${System.currentTimeMillis() - t0} ms, threads=$threads, v${NativeAsr.version()}")
-            } catch (t: Throwable) {
-                Log.e(TAG, "load failed", t)
-                err = t.message ?: t.toString()
+            val err = try { load(app, codesFor(mode), progress); null } catch (t: Throwable) {
+                Log.e(TAG, "load failed", t); t.message ?: t.toString()
             }
-            val list = synchronized(waiters) { loading = false; ArrayList(waiters).also { waiters.clear() } }
-            main.post { list.forEach { it(err == null, err) } }
+            main.post { done?.invoke(err == null, err) }
         }
     }
 
-    /** Starts listening. Any running dictation is stopped first. Needs RECORD_AUDIO. */
+    /** Native thread. */
+    private fun load(app: Context, codes: List<String>, progress: ((String) -> Unit)?) {
+        val missing = codes.filter { it !in models }
+        if (missing.isEmpty() && (codes.size < 2 || lidTried)) return
+        val t0 = System.currentTimeMillis()
+        ModelManager.prepare(app) { name -> main.post { progress?.invoke("Unpacking $name…") } }
+        if (threads == 0) threads = NativeAsr.pinFastCores().coerceAtLeast(1)
+        val vad = ModelManager.file(app, ModelManager.VAD).absolutePath
+        for (code in missing) {
+            main.post { progress?.invoke("Loading ${if (code == "hi") "Hindi" else "English"} model…") }
+            val name = if (code == "hi") ModelManager.HINDI else ModelManager.ENGLISH
+            val m = NativeAsr.loadModel(ModelManager.file(app, name).absolutePath, vad)
+            if (m == 0L) throw IllegalStateException("$name: ${NativeAsr.lastError()}")
+            NativeAsr.setThreads(m, threads)
+            models[code] = m
+            ready = true
+            Log.i(TAG, "loaded $name langs=${NativeAsr.modelLangs(m)}")
+        }
+        if (codes.size > 1 && !lidTried) {
+            lidTried = true
+            lid = NativeAsr.lidLoad(
+                ModelManager.file(app, ModelManager.LID).readBytes(),
+                ModelManager.file(app, ModelManager.VAD).readBytes(), threads
+            )
+            if (lid == 0L) Log.w(TAG, "tinylid failed to load: auto-detect off")
+        }
+        Log.i(TAG, "ready in ${System.currentTimeMillis() - t0} ms, threads=$threads, v${NativeAsr.version()}")
+    }
+
+    /** Starts listening for [listener]. A running dictation is stopped first (its text is still delivered). */
     fun start(ctx: Context, mode: LangMode, listener: DictationListener) {
-        current?.stop()
+        val my = ++gen
         val app = ctx.applicationContext
-        ensureLoaded(app) { ok, err ->
-            if (!ok) { listener.onError(err ?: "model error"); listener.onEnd(); return@ensureLoaded }
-            val d = Dictation(app, mode, listener)
-            current = d
-            d.begin()
+        val cur = current
+        if (cur != null) {
+            cur.stop()
+            cur.then = { if (gen == my) launch(app, mode, listener) }
+        } else {
+            launch(app, mode, listener)
         }
     }
 
-    fun stop() { current?.stop() }
+    private fun launch(app: Context, mode: LangMode, listener: DictationListener) {
+        val d = Dictation(app, mode, listener)
+        current = d
+        d.begin()
+    }
 
-    fun cancel() { current?.cancel() }
+    /** Stops [listener]'s dictation (or any, with null): the last words are still written. */
+    fun stop(listener: DictationListener? = null) {
+        val cur = current ?: return
+        if (listener != null && cur.l !== listener) return
+        gen++
+        cur.stop()
+    }
 
-    fun toggle(ctx: Context, mode: LangMode, listener: DictationListener) {
-        if (isListening) stop() else start(ctx, mode, listener)
+    /** Stops [listener]'s dictation and drops what it has not written yet. */
+    fun cancel(listener: DictationListener? = null) {
+        val cur = current ?: return
+        if (listener != null && cur.l !== listener) return
+        gen++
+        cur.cancel()
     }
 
     // ---- one dictation ----
@@ -118,14 +157,14 @@ object AsrEngine {
     private class Dictation(val ctx: Context, val mode: LangMode, val l: DictationListener) {
         @Volatile var active = false
         @Volatile private var cancelled = false
-        private var recordThread: Thread? = null
+        var then: (() -> Unit)? = null
 
-        // Native-thread state
+        // native-thread state
         private var session = 0L
         private var lang = if (mode == LangMode.AUTO) Prefs.lastAutoLang(ctx) else mode.code
-        private val auto = mode == LangMode.AUTO && lid != 0L
+        private var auto = mode == LangMode.AUTO
         private var locked = !auto
-        private var audio = FloatArray(RATE * 30)
+        private var audio = FloatArray(if (auto) RATE * 8 else 0)
         private var audioLen = 0
         private var nextCheck = 0
         private val checks = intArrayOf(RATE * 3 / 2, RATE * 3, RATE * 5)
@@ -136,14 +175,26 @@ object AsrEngine {
 
         fun begin() {
             active = true
-            exec.execute { openSession(lang) }
-            post { l.onListening(true); l.onLanguage(lang) }
-            recordThread = Thread({ record() }, "bolo-mic").apply { priority = Thread.MAX_PRIORITY; start() }
+            l.onListening(true)
+            l.onLanguage(lang)
+            exec.execute {
+                try {
+                    load(ctx, codesFor(mode), null)
+                    if (auto && lid == 0L) { auto = false; locked = true }
+                    openSession(lang)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "load", t)
+                    post { l.onError("Model error: ${t.message}") }
+                    active = false
+                }
+            }
+            Thread({ record() }, "bolo-mic").apply { priority = Thread.MAX_PRIORITY; start() }
         }
 
         fun stop() {
             if (!active) return
             active = false
+            if (!cancelled) l.onProcessing()
         }
 
         fun cancel() {
@@ -151,6 +202,7 @@ object AsrEngine {
             active = false
         }
 
+        /** Posts a result, unless the dictation was cancelled. */
         private fun post(r: () -> Unit) = main.post { if (!cancelled) r() }
 
         /** Plays [path] (16 kHz mono 16-bit WAV) in real time as if it came from the microphone. */
@@ -173,51 +225,56 @@ object AsrEngine {
                 val wait = (next - System.nanoTime()) / 1_000_000
                 if (wait > 0) Thread.sleep(wait)
             }
-            // Like a user who taps stop a moment after speaking.
-            Thread.sleep(300)
-            active = false
+            Thread.sleep(300) // like a user who taps stop a moment after speaking
         }
 
         @SuppressLint("MissingPermission")
         private fun record() {
-            debugWav?.let { path ->
-                try { recordFromWav(path) } catch (t: Throwable) { post { l.onError("wav: ${t.message}") } }
-                active = false
-                exec.execute { finish() }
-                return
-            }
-            val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT)
             var rec: AudioRecord? = null
             try {
+                val wav = debugWav
+                if (wav != null) { recordFromWav(wav); return }
+                val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT)
                 rec = AudioRecord(
                     MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_FLOAT, maxOf(min, CHUNK * 4 * 4)
                 )
-                if (rec.state != AudioRecord.STATE_INITIALIZED) throw IllegalStateException("Microphone unavailable")
+                if (rec.state != AudioRecord.STATE_INITIALIZED) throw IllegalStateException("Mic nahi mila")
                 rec.startRecording()
-                if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IllegalStateException("Microphone busy")
+                if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IllegalStateException("Mic busy hai (koi aur app use kar raha hai)")
+                var total = 0
+                var quiet = 0
+                var speech = false
                 while (active) {
                     val buf = FloatArray(CHUNK)
                     var got = 0
                     while (got < CHUNK && active) {
                         val r = rec.read(buf, got, CHUNK - got, AudioRecord.READ_BLOCKING)
-                        if (r < 0) throw IllegalStateException("Microphone read error $r")
+                        if (r < 0) throw IllegalStateException("Mic read error $r")
                         got += r
                     }
                     if (got == 0) continue
                     var sum = 0.0
                     for (i in 0 until got) sum += buf[i] * buf[i]
                     val level = sqrt(sum / got).toFloat()
-                    post { l.onLevel(level) }
+                    main.post { if (!cancelled) l.onLevel(level) }
                     val n = got
                     exec.execute { feed(buf, n) }
+                    total += n
+                    if (level >= VOICE_RMS) { speech = true; quiet = 0 } else quiet += n
+                    val autoStop = (speech && quiet >= SILENCE_AFTER_SPEECH) || (!speech && quiet >= SILENCE_NO_SPEECH) || total >= MAX_LEN
+                    if (autoStop && active) {
+                        Log.i(TAG, "auto-stop after ${total / RATE}s (speech=$speech)")
+                        active = false
+                        main.post { if (!cancelled) l.onProcessing() }
+                    }
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "record", t)
-                val msg = if (t is SecurityException) "Microphone permission needed" else (t.message ?: "mic error")
+                val msg = if (t is SecurityException) "Mic permission chahiye" else (t.message ?: "mic error")
                 post { l.onError(msg) }
-                active = false
             } finally {
+                active = false
                 try { rec?.stop() } catch (_: Throwable) {}
                 rec?.release()
                 exec.execute { finish() }
@@ -228,7 +285,8 @@ object AsrEngine {
 
         private fun openSession(code: String) {
             if (session != 0L) NativeAsr.sessionFree(session)
-            val model = models[code] ?: models.values.first()
+            session = 0L
+            val model = models[code] ?: models.values.firstOrNull() ?: return
             session = NativeAsr.sessionNew(model, code, 0)
             if (session == 0L) {
                 val e = NativeAsr.lastError()
@@ -239,7 +297,7 @@ object AsrEngine {
         private fun feed(buf: FloatArray, n: Int) {
             if (cancelled || session == 0L) return
             if (!locked) {
-                if (audioLen + n > audio.size) audio = audio.copyOf(audio.size * 2)
+                if (audioLen + n > audio.size) audio = audio.copyOf(maxOf(audio.size * 2, audioLen + n))
                 System.arraycopy(buf, 0, audio, audioLen, n)
                 audioLen += n
             }
@@ -270,7 +328,7 @@ object AsrEngine {
                 lastPartial = ""
                 openSession(code)
                 post { l.onLanguage(code) }
-                handle(NativeAsr.sessionPush(session, audio, audioLen))
+                if (session != 0L) handle(NativeAsr.sessionPush(session, audio, audioLen))
             }
             if (confident) sure = true
             if (confident || last) lock()
@@ -291,21 +349,30 @@ object AsrEngine {
         }
 
         private fun finish() {
-            if (session != 0L) {
-                if (!cancelled) {
+            try {
+                if (session != 0L && !cancelled) {
                     if (!locked && audioLen > RATE / 2) detect(0.6f, last = true)
-                    handle(NativeAsr.sessionFinish(session))
+                    // With nothing open (the last partial empty), finish() has only silence left, from which the
+                    // Hindi model can invent a phrase: drop its words then.
+                    val nothingOpen = lastPartial.isBlank()
+                    handle(NativeAsr.sessionFinish(session), dropCommits = nothingOpen)
                     lock()
                     if (mode == LangMode.AUTO && sure) Prefs.setLastAutoLang(ctx, lang)
                 }
-                NativeAsr.sessionFree(session)
+            } finally {
+                if (session != 0L) NativeAsr.sessionFree(session)
                 session = 0L
             }
-            post { l.onPartial(""); l.onListening(false); l.onEnd() }
-            if (current === this) current = null
+            main.post {
+                if (!cancelled) l.onPartial("")
+                l.onListening(false)
+                l.onEnd()
+                if (current === this) current = null
+                then?.invoke()
+            }
         }
 
-        private fun handle(json: String?) {
+        private fun handle(json: String?, dropCommits: Boolean = false) {
             if (json.isNullOrEmpty() || cancelled) return
             val events = try { JSONArray(json) } catch (e: Exception) { return }
             var committed = false
@@ -316,6 +383,7 @@ object AsrEngine {
                     "commit" -> {
                         val (text, join) = words(e.optJSONArray("words"))
                         if (text.isEmpty()) continue
+                        if (dropCommits) { Log.i(TAG, "dropped after-silence words: $text"); continue }
                         committed = true
                         if (locked) {
                             post { l.onCommit(text, join) }
@@ -326,8 +394,12 @@ object AsrEngine {
                     }
                     "partial" -> {
                         val open = words(e.optJSONArray("open")).first
-                        val tail = words(e.optJSONArray("tail")).first
-                        partial = listOf(open, tail).filter { it.isNotEmpty() }.joinToString(" ")
+                        val (tail, tailJoin) = words(e.optJSONArray("tail"))
+                        partial = when {
+                            tail.isEmpty() -> open
+                            open.isEmpty() || tailJoin -> open + tail
+                            else -> "$open $tail"
+                        }
                     }
                 }
             }

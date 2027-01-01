@@ -40,7 +40,10 @@ JNIEXPORT jint JNICALL FN(pinFastCores)(JNIEnv *env, jclass cls) {
     cpu_set_t set;
     CPU_ZERO(&set);
     for (int i = 0; i < n; i++) if (cap[i] * 100 >= max * pct) CPU_SET(i, &set);
-    if (chosen > 0) sched_setaffinity(0, sizeof set, &set);
+    if (chosen > 0 && sched_setaffinity(0, sizeof set, &set) != 0) {
+        LOGI("sched_setaffinity failed: not pinned");
+        chosen = chosen > 2 ? 2 : chosen;
+    }
     if (chosen > 4) chosen = 4;
     LOGI("pinned to %d fast cores (of %d)", chosen, n);
     return chosen;

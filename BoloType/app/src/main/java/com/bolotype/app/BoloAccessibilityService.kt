@@ -31,9 +31,11 @@ class BoloAccessibilityService : AccessibilityService() {
     /** Inserts [text] at the cursor of the focused field. Returns false when there is no editable focused field. */
     fun insert(text: String, joinFirst: Boolean): Boolean {
         val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        node.refresh() // the cached text may predate our last insert
         if (!node.isEditable) return false
         val showingHint = Build.VERSION.SDK_INT >= 26 && node.isShowingHintText
-        val old = if (showingHint) "" else (node.text?.toString() ?: "")
+        var old = if (showingHint) "" else (node.text?.toString() ?: "")
+        if (Build.VERSION.SDK_INT >= 26 && old.isNotEmpty() && old == node.hintText?.toString()) old = ""
         var start = node.textSelectionStart
         var end = node.textSelectionEnd
         if (start < 0 || start > old.length) start = old.length
@@ -43,7 +45,9 @@ class BoloAccessibilityService : AccessibilityService() {
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText)
         }
-        if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+        val web = node.className?.toString()?.contains("WebView") == true ||
+            node.packageName?.toString()?.let { it.contains("chrome") || it.contains("browser") } == true
+        if (!web && node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
             val cursor = start + ins.length
             val sel = Bundle().apply {
                 putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cursor)
@@ -52,11 +56,16 @@ class BoloAccessibilityService : AccessibilityService() {
             node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel)
             return true
         }
-        // Some fields (e.g. web views) refuse SET_TEXT: paste instead.
+        // Web pages and some fields ignore SET_TEXT: paste instead, then give the user's clipboard back.
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val saved = runCatching { cm.primaryClip }.getOrNull()
         cm.setPrimaryClip(ClipData.newPlainText("BoloType", ins))
-        return node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        val ok = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        if (saved != null) handler.postDelayed({ runCatching { cm.setPrimaryClip(saved) } }, 400)
+        return ok
     }
+
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
 
     companion object {
         @Volatile var instance: BoloAccessibilityService? = null

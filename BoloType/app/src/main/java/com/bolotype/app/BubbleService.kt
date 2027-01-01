@@ -1,6 +1,5 @@
 package com.bolotype.app
 
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -47,7 +46,6 @@ class BubbleService : Service() {
     private lateinit var bubbleParams: WindowManager.LayoutParams
     private lateinit var previewParams: WindowManager.LayoutParams
     private val main = Handler(Looper.getMainLooper())
-    private var pulse: ValueAnimator? = null
     private var listening = false
     private val unsent = StringBuilder()
     private var hidePreview: Runnable? = null
@@ -66,13 +64,23 @@ class BubbleService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        startInForeground()
-        if (bubble == null) {
-            if (!Settings.canDrawOverlays(this)) { stopSelf(); return START_NOT_STICKY }
-            addViews()
-            AsrEngine.ensureLoaded(this) { ok, err -> if (!ok) toast("Model error: $err") }
+        // A restart by the system (null intent) comes from the background, where Android does not give the mic back.
+        if (intent == null || !Settings.canDrawOverlays(this) ||
+            checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            stopSelf(); return START_NOT_STICKY
         }
-        return START_STICKY
+        try {
+            startInForeground()
+        } catch (t: Throwable) {
+            toast("Bubble start nahi hua: app kholke dobara chalu karo")
+            stopSelf(); return START_NOT_STICKY
+        }
+        if (bubble == null) {
+            addViews()
+            AsrEngine.preload(this, Prefs.langMode(this)) { ok, err -> if (!ok) toast("Model error: $err") }
+        }
+        return START_NOT_STICKY
     }
 
     private fun startInForeground() {
@@ -150,12 +158,14 @@ class BubbleService : Service() {
             background = GradientDrawable().apply { cornerRadius = dp(16f).toFloat(); setColor(0xEE1C1633.toInt()) }
             visibility = View.GONE
         }
+        pv.maxWidth = (resources.displayMetrics.widthPixels * 0.92f).toInt()
         previewParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
             flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            horizontalMargin = 0.03f
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            // Android 12+ lets touches pass through another app's overlay only if it is at most 80% opaque.
+            alpha = 0.8f
         }
         wm.addView(pv, previewParams)
         preview = pv
@@ -260,13 +270,13 @@ class BubbleService : Service() {
     }
 
     private fun toggle() {
-        if (AsrEngine.isListening && listening) { AsrEngine.stop(); return }
+        if (AsrEngine.isRecording(listener)) { AsrEngine.stop(listener); return }
+        if (AsrEngine.isBusy(listener)) return // still writing the last words
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             toast("Mic permission chahiye: app kholo")
             startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             return
         }
-        if (!AsrEngine.ready) showPreview("Model load ho raha hai…", hint = true)
         unsent.setLength(0)
         AsrEngine.start(this, Prefs.langMode(this), listener)
     }
@@ -281,11 +291,18 @@ class BubbleService : Service() {
             icon?.setImageResource(if (listening) R.drawable.ic_stop else R.drawable.ic_mic)
             if (listening) {
                 said.setLength(0)
-                showPreview(if (lang == "en") "Listening… bolo" else "सुन रहा हूँ… बोलिए", hint = true)
+                showPreview(if (Prefs.langMode(this@BubbleService) == LangMode.ENGLISH) "Listening… bolo" else "सुन रहा हूँ… बोलिए", hint = true)
             } else {
-                pulse?.cancel()
+                icon?.animate()?.cancel()
                 icon?.scaleX = 1f; icon?.scaleY = 1f
             }
+        }
+
+        override fun onProcessing() {
+            icon?.background = idleBg()
+            icon?.setImageResource(R.drawable.ic_mic)
+            icon?.animate()?.scaleX(1f)?.scaleY(1f)?.setDuration(100)?.start()
+            if (said.isEmpty() && preview?.text?.startsWith("सुन") != false) showPreview("लिख रहा हूँ…", hint = true)
         }
 
         override fun onLanguage(code: String) {
@@ -299,7 +316,6 @@ class BubbleService : Service() {
         }
 
         override fun onPartial(text: String) {
-            if (!listening) return
             val full = listOf(said.toString(), text).filter { it.isNotBlank() }.joinToString(" ")
             if (full.isNotBlank()) showPreview(full)
         }
@@ -340,8 +356,7 @@ class BubbleService : Service() {
 
     override fun onDestroy() {
         running = false
-        if (listening) AsrEngine.cancel()
-        pulse?.cancel()
+        AsrEngine.cancel(listener)
         bubble?.let { runCatching { wm.removeView(it) } }
         preview?.let { runCatching { wm.removeView(it) } }
         bubble = null

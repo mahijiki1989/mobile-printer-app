@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.inputmethodservice.InputMethodService
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.HapticFeedbackConstants
@@ -11,17 +12,30 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
 import android.widget.ImageButton
 import android.widget.TextView
 import kotlin.math.min
 
-/** The voice keyboard: a big mic button, live text as you speak, and a few keys (punctuation, space, delete, enter). */
+/**
+ * The voice keyboard: a big mic button, live (underlined) text as you speak, and a few keys.
+ * While a dictation runs its text goes to the field it started in; a key pressed meanwhile stops the dictation and is
+ * typed after its last words, so nothing is written twice.
+ */
 class BoloKeyboardService : InputMethodService() {
     private var mic: ImageButton? = null
     private var status: TextView? = null
     private var langChip: TextView? = null
-    private var listening = false
     private val main = Handler(Looper.getMainLooper())
+
+    /** The field of the running dictation, and the text before the cursor when its partial started. */
+    private var dictIc: InputConnection? = null
+    private var prefix: CharSequence? = null
+    private val afterDictation = ArrayList<(InputConnection) -> Unit>()
+    private var restartAfter = false
+
+    private val imm get() = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
 
     @SuppressLint("ClickableViewAccessibility", "InflateParams")
     override fun onCreateInputView(): View {
@@ -37,37 +51,45 @@ class BoloKeyboardService : InputMethodService() {
             val m = Prefs.langMode(this).next()
             Prefs.setLangMode(this, m)
             showLang()
-            if (listening) { AsrEngine.stop(); main.postDelayed({ toggle() }, 250) }
+            AsrEngine.preload(this, m)
+            if (AsrEngine.isRecording(listener)) { restartAfter = true; AsrEngine.stop(listener) }
         }
-        v.findViewById<View>(R.id.switchKb).setOnClickListener {
+        val switchKb = v.findViewById<View>(R.id.switchKb)
+        switchKb.setOnClickListener {
             it.haptic()
-            if (!switchToNextInputMethod(false)) {
-                (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).showInputMethodPicker()
-            }
+            val switched = Build.VERSION.SDK_INT >= 28 && switchToNextInputMethod(false)
+            if (!switched) imm.showInputMethodPicker()
         }
-        v.findViewById<View>(R.id.switchKb).setOnLongClickListener {
-            (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).showInputMethodPicker()
-            true
-        }
+        switchKb.setOnLongClickListener { imm.showInputMethodPicker(); true }
         for ((id, s) in listOf(R.id.comma to ",", R.id.period to "।", R.id.question to "?", R.id.dot to ".", R.id.excl to "!")) {
-            v.findViewById<View>(id).setOnClickListener { it.haptic(); commitPlain(s) }
+            v.findViewById<View>(id).setOnClickListener { it.haptic(); key { ic -> ic.commitText(s, 1) } }
         }
-        v.findViewById<View>(R.id.space).setOnClickListener { it.haptic(); commitPlain(" ") }
-        v.findViewById<View>(R.id.enter).setOnClickListener { it.haptic(); enter() }
+        v.findViewById<View>(R.id.space).setOnClickListener { it.haptic(); key { ic -> ic.commitText(" ", 1) } }
+        v.findViewById<View>(R.id.enter).setOnClickListener { it.haptic(); key { enter(it) } }
         v.findViewById<View>(R.id.backspace).setOnTouchListener(RepeatTouch { backspace() })
         return v
     }
 
     private fun View.haptic() = performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
 
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        // Another field: the running dictation belongs to the old one, so drop what it has not written yet.
+        if (!restarting && AsrEngine.isBusy(listener)) {
+            AsrEngine.cancel(listener)
+            afterDictation.clear()
+        }
+    }
+
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         showLang()
-        AsrEngine.ensureLoaded(this) { ok, err -> if (!ok) status?.text = "Model error: $err" }
+        if (!AsrEngine.ready) AsrEngine.preload(this, Prefs.langMode(this))
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
-        if (listening) AsrEngine.stop()
+        // Keyboard hidden: stop listening; the last words still go to the same field.
+        AsrEngine.stop(listener)
         super.onFinishInputView(finishingInput)
     }
 
@@ -76,23 +98,45 @@ class BoloKeyboardService : InputMethodService() {
     }
 
     private fun toggle() {
-        if (listening) { AsrEngine.stop(); return }
+        if (AsrEngine.isRecording(listener)) { AsrEngine.stop(listener); return }
+        if (AsrEngine.isBusy(listener)) return // still writing the last words
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             status?.text = "Mic permission do: BoloType app kholo"
             startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             return
         }
-        if (!AsrEngine.ready) status?.text = "Model load ho raha hai…"
+        val ic = currentInputConnection ?: return
+        ic.finishComposingText()
+        dictIc = ic
+        prefix = null
         AsrEngine.start(this, Prefs.langMode(this), listener)
+    }
+
+    /** Runs a key's action now, or after the dictation's last words if one is running. */
+    private fun key(action: (InputConnection) -> Unit) {
+        if (AsrEngine.isBusy(listener)) {
+            afterDictation.add(action)
+            AsrEngine.stop(listener)
+            return
+        }
+        val ic = currentInputConnection ?: return
+        ic.finishComposingText()
+        action(ic)
     }
 
     private val listener = object : DictationListener {
         override fun onListening(listening: Boolean) {
-            this@BoloKeyboardService.listening = listening
             mic?.setBackgroundResource(if (listening) R.drawable.mic_rec_bg else R.drawable.mic_bg)
             mic?.setImageResource(if (listening) R.drawable.ic_stop else R.drawable.ic_mic)
             status?.text = if (listening) "सुन रहा हूँ… बोलिए" else "Mic dabao aur bolo"
-            if (!listening) { mic?.scaleX = 1f; mic?.scaleY = 1f }
+            if (!listening) { mic?.animate()?.cancel(); mic?.scaleX = 1f; mic?.scaleY = 1f }
+        }
+
+        override fun onProcessing() {
+            mic?.setBackgroundResource(R.drawable.mic_bg)
+            mic?.setImageResource(R.drawable.ic_mic)
+            mic?.animate()?.scaleX(1f)?.scaleY(1f)?.setDuration(100)?.start()
+            status?.text = "लिख रहा हूँ…"
         }
 
         override fun onLanguage(code: String) {
@@ -107,21 +151,23 @@ class BoloKeyboardService : InputMethodService() {
         }
 
         override fun onPartial(text: String) {
-            val ic = currentInputConnection ?: return
-            if (text.isEmpty()) { ic.setComposingText("", 1); return }
-            ic.setComposingText("", 1)
-            val before = ic.getTextBeforeCursor(1, 0)
+            val ic = dictIc ?: return
+            if (text.isEmpty()) {
+                if (prefix != null) ic.setComposingText("", 1)
+                prefix = null
+                return
+            }
+            val before = prefix ?: (ic.getTextBeforeCursor(1, 0) ?: "").also { prefix = it }
             ic.setComposingText(TextUtil.spaced(before, text, false), 1)
             status?.text = text
         }
 
         override fun onCommit(text: String, joinFirst: Boolean) {
-            val ic = currentInputConnection ?: return
-            ic.beginBatchEdit()
-            ic.setComposingText("", 1)
-            val before = ic.getTextBeforeCursor(1, 0)
+            val ic = dictIc ?: return
+            // commitText replaces the composing (partial) text, if any.
+            val before = prefix ?: ic.getTextBeforeCursor(1, 0)
             ic.commitText(TextUtil.spaced(before, text, joinFirst), 1)
-            ic.endBatchEdit()
+            prefix = null
         }
 
         override fun onError(message: String) {
@@ -129,34 +175,43 @@ class BoloKeyboardService : InputMethodService() {
         }
 
         override fun onEnd() {
-            currentInputConnection?.finishComposingText()
+            val ic = dictIc
+            ic?.finishComposingText()
+            dictIc = null
+            prefix = null
             showLang()
+            if (ic != null) afterDictation.forEach { it(ic) }
+            afterDictation.clear()
+            if (restartAfter) { restartAfter = false; main.post { toggle() } }
         }
     }
 
-    private fun commitPlain(s: String) {
+    private fun backspace() {
+        if (AsrEngine.isBusy(listener)) { key { sendDel(it) }; return }
         val ic = currentInputConnection ?: return
-        ic.finishComposingText()
-        ic.commitText(s, 1)
+        sendDel(ic)
     }
 
-    private fun backspace() {
-        val ic = currentInputConnection ?: return
+    private fun sendDel(ic: InputConnection) {
         val sel = ic.getSelectedText(0)
         if (!sel.isNullOrEmpty()) ic.commitText("", 1)
-        else sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+        else {
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
+        }
     }
 
-    private fun enter() {
-        val ic = currentInputConnection ?: return
-        ic.finishComposingText()
+    private fun enter(ic: InputConnection) {
         val info = currentInputEditorInfo
-        val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
-        val noEnterAction = (info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0
-        if (!noEnterAction && action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
+        val opts = info?.imeOptions ?: 0
+        val action = opts and EditorInfo.IME_MASK_ACTION
+        val noEnterAction = opts and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0
+        val multiLine = (info?.inputType ?: 0) and android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0
+        if (!noEnterAction && !multiLine && action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
             ic.performEditorAction(action)
         } else {
-            sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
         }
     }
 

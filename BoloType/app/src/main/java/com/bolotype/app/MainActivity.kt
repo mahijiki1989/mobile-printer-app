@@ -64,7 +64,7 @@ class MainActivity : Activity() {
 
     private fun loadModels() {
         modelStatus.text = "⏳ Model taiyaar ho raha hai (pehli baar ~10 sec)…"
-        AsrEngine.ensureLoaded(this, progress = { modelStatus.text = "⏳ $it" }) { ok, err ->
+        AsrEngine.preload(this, Prefs.langMode(this), progress = { modelStatus.text = "⏳ $it" }) { ok, err ->
             modelStatus.text = if (ok) "✅ Offline model ready — Hindi + English (TinyASR)" else "❌ Model error: $err"
             modelStatus.setTextColor(if (ok) getColor(R.color.ok) else getColor(R.color.rec))
         }
@@ -262,7 +262,7 @@ class MainActivity : Activity() {
                 stateListAnimator = null
                 minWidth = 0
                 setPadding(dp(6), 0, dp(6), 0)
-                setOnClickListener { Prefs.setLangMode(this@MainActivity, m); drawLang() }
+                setOnClickListener { Prefs.setLangMode(this@MainActivity, m); drawLang(); loadModels() }
             }
             langRow.addView(b, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(6) })
         }
@@ -271,7 +271,8 @@ class MainActivity : Activity() {
     // ---------- test dictation ----------
 
     private fun testToggle() {
-        if (testListening) { AsrEngine.stop(); return }
+        if (AsrEngine.isRecording(testListener)) { AsrEngine.stop(testListener); return }
+        if (AsrEngine.isBusy(testListener)) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1); return
         }
@@ -305,6 +306,12 @@ class MainActivity : Activity() {
             testMic.background = getDrawable(if (listening) R.drawable.mic_rec_bg else R.drawable.mic_bg)
             testMic.setImageResource(if (listening) R.drawable.ic_stop else R.drawable.ic_mic)
             if (listening) testBox.hint = "सुन रहा हूँ… बोलिए" else { testBox.hint = "Mic dabao aur bolo…"; testMic.scaleX = 1f; testMic.scaleY = 1f }
+        }
+
+        override fun onProcessing() {
+            testMic.background = getDrawable(R.drawable.mic_bg)
+            testMic.setImageResource(R.drawable.ic_mic)
+            testBox.hint = "लिख रहा हूँ…"
         }
 
         override fun onLevel(level: Float) {
