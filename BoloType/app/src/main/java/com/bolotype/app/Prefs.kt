@@ -31,6 +31,10 @@ object Prefs {
     fun bubbleY(c: Context): Int = sp(c).getInt("bubble_y", 400)
     fun setBubblePos(c: Context, x: Int, y: Int) = sp(c).edit().putInt("bubble_x", x).putInt("bubble_y", y).apply()
 
+    /** Engine: false = TinyASR (offline, default), true = the phone's Google speech recognizer. */
+    fun useGoogle(c: Context): Boolean = sp(c).getBoolean("google", false)
+    fun setUseGoogle(c: Context, on: Boolean) = sp(c).edit().putBoolean("google", on).apply()
+
     fun bubbleWanted(c: Context): Boolean = sp(c).getBoolean("bubble_on", false)
     fun setBubbleWanted(c: Context, on: Boolean) = sp(c).edit().putBoolean("bubble_on", on).apply()
 }

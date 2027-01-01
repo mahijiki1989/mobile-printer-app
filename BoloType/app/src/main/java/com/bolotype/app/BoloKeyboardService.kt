@@ -67,6 +67,17 @@ class BoloKeyboardService : InputMethodService() {
         v.findViewById<View>(R.id.space).setOnClickListener { it.haptic(); key { ic -> ic.commitText(" ", 1) } }
         v.findViewById<View>(R.id.enter).setOnClickListener { it.haptic(); key { enter(it) } }
         v.findViewById<View>(R.id.backspace).setOnTouchListener(RepeatTouch { backspace() })
+        // Keep the keys above the navigation bar (3-button or gesture bar).
+        val padBottom = v.paddingBottom
+        v.setOnApplyWindowInsetsListener { view, insets ->
+            val nav = if (Build.VERSION.SDK_INT >= 30) {
+                insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom
+            } else {
+                @Suppress("DEPRECATION") insets.systemWindowInsetBottom
+            }
+            view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, padBottom + nav)
+            insets
+        }
         return v
     }
 
@@ -128,7 +139,10 @@ class BoloKeyboardService : InputMethodService() {
         override fun onListening(listening: Boolean) {
             mic?.setBackgroundResource(if (listening) R.drawable.mic_rec_bg else R.drawable.mic_bg)
             mic?.setImageResource(if (listening) R.drawable.ic_stop else R.drawable.ic_mic)
-            status?.text = if (listening) "सुन रहा हूँ… बोलिए" else "Mic dabao aur bolo"
+            if (listening || status?.text?.startsWith("⚠") != true) {
+                status?.text = if (listening) "सुन रहा हूँ… बोलिए" else "Mic dabao aur bolo"
+                status?.setTextColor(0xFFA59FC4.toInt())
+            }
             if (!listening) { mic?.animate()?.cancel(); mic?.scaleX = 1f; mic?.scaleY = 1f }
         }
 
@@ -171,7 +185,9 @@ class BoloKeyboardService : InputMethodService() {
         }
 
         override fun onError(message: String) {
-            status?.text = message
+            status?.text = "⚠ $message"
+            status?.setTextColor(0xFFFCA5A5.toInt())
+            status?.maxLines = 3
         }
 
         override fun onEnd() {

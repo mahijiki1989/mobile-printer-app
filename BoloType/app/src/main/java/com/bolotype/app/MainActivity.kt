@@ -99,6 +99,31 @@ class MainActivity : Activity() {
         langCard.addView(note("Auto: Hindi ya English khud pehchaanta hai. Hinglish ke liye हिंदी chuno — English words English mein hi likhe jaate hain."))
         rows.add { drawLang() }
 
+        // Engine
+        val engCard = card("⚙️  Engine")
+        val engRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        engCard.addView(engRow)
+        engCard.addView(note("TinyASR: poora offline, phone ke andar. Google: phone ka Google speech (Hindi offline pack ho to bina internet, warna internet chahiye)."))
+        rows.add {
+            engRow.removeAllViews()
+            val g = Prefs.useGoogle(this)
+            for ((label, google) in listOf("TinyASR (offline)" to false, "Google" to true)) {
+                engRow.addView(Button(this).apply {
+                    text = label
+                    isAllCaps = false
+                    textSize = 14f
+                    setTextColor(Color.WHITE)
+                    background = getDrawable(if (g == google) R.drawable.btn_bg else R.drawable.key_bg)
+                    stateListAnimator = null
+                    minWidth = 0
+                    setOnClickListener {
+                        if (google && !GoogleSpeech.available(this@MainActivity)) toast("Google speech is phone mein nahi mila")
+                        Prefs.setUseGoogle(this@MainActivity, google); refresh()
+                    }
+                }, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(6) })
+            }
+        }
+
         // Try it
         val test = card("🎤  Yahan try karo")
         val tr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -182,6 +207,28 @@ class MainActivity : Activity() {
         val s4 = card("4️⃣  Poco / Xiaomi (HyperOS) ke liye zaroori")
         s4.addView(note("App info → Other permissions → \"Display pop-up windows while running in background\" ✔ aur \"Show on lock screen\".\nBattery saver → No restrictions.  Autostart ON karo — taaki bubble band na ho."))
         s4.addView(smallBtn("App info kholo") { openAppSettings() })
+
+        // Problems
+        val diag = card("🩺  Problem aaye to")
+        val errs = TextView(this).apply {
+            textSize = 12f
+            setTextColor(getColor(R.color.muted))
+            setTextIsSelectable(true)
+        }
+        diag.addView(errs)
+        val dr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0) }
+        dr.addView(smallBtn("Errors copy karo") {
+            val cm = getSystemService(android.content.ClipboardManager::class.java)
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("BoloType errors", ErrorLog.read(this)))
+            toast("Copy ho gaya — chat mein paste karke bhejo")
+        })
+        dr.addView(smallBtn("Clear") { ErrorLog.clear(this); refresh() }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)).apply { marginStart = dp(8) })
+        diag.addView(dr)
+        rows.add {
+            val e = ErrorLog.read(this).lines().takeLast(6).joinToString("\n")
+            errs.text = if (e.isBlank()) "Koi error nahi ✅" else e
+        }
 
         root.addView(TextView(this).apply {
             text = "Model: TinyASR by Telegram (Apache-2.0) • 100% offline — aapki awaaz phone se bahar nahi jaati."
@@ -333,7 +380,10 @@ class MainActivity : Activity() {
             insert(text, joinFirst)
         }
 
-        override fun onError(message: String) = toast(message)
+        override fun onError(message: String) {
+            toast(message)
+            refresh()
+        }
 
         override fun onEnd() = clearPartial()
     }

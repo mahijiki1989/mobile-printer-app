@@ -68,9 +68,10 @@ object AsrEngine {
     @Volatile var debugWav: String? = null
 
     /** Whether [listener]'s dictation is running (recording or writing its last words). */
-    fun isBusy(listener: DictationListener): Boolean = current?.l === listener
+    fun isBusy(listener: DictationListener): Boolean = current?.l === listener || GoogleSpeech.isBusy(listener)
 
-    fun isRecording(listener: DictationListener): Boolean = current?.let { it.l === listener && it.active } == true
+    fun isRecording(listener: DictationListener): Boolean =
+        current?.let { it.l === listener && it.active } == true || GoogleSpeech.isRecording(listener)
 
     private fun codesFor(mode: LangMode) = when (mode) {
         LangMode.HINDI -> listOf("hi")
@@ -120,6 +121,12 @@ object AsrEngine {
 
     /** Starts listening for [listener]. A running dictation is stopped first (its text is still delivered). */
     fun start(ctx: Context, mode: LangMode, listener: DictationListener) {
+        if (Prefs.useGoogle(ctx)) {
+            stop(); GoogleSpeech.cancel(null)
+            GoogleSpeech.start(ctx, mode, listener)
+            return
+        }
+        GoogleSpeech.cancel(null)
         val my = ++gen
         val app = ctx.applicationContext
         val cur = current
@@ -139,6 +146,7 @@ object AsrEngine {
 
     /** Stops [listener]'s dictation (or any, with null): the last words are still written. */
     fun stop(listener: DictationListener? = null) {
+        GoogleSpeech.stop(listener)
         val cur = current ?: return
         if (listener != null && cur.l !== listener) return
         gen++
@@ -147,6 +155,7 @@ object AsrEngine {
 
     /** Stops [listener]'s dictation and drops what it has not written yet. */
     fun cancel(listener: DictationListener? = null) {
+        GoogleSpeech.cancel(listener)
         val cur = current ?: return
         if (listener != null && cur.l !== listener) return
         gen++
@@ -185,7 +194,8 @@ object AsrEngine {
                     openSession(lang)
                 } catch (t: Throwable) {
                     Log.e(TAG, "load", t)
-                    post { l.onError("Model error: ${t.message}") }
+                    ErrorLog.add(ctx, "load: $t")
+                    post { l.onError("Model error: ${t.message ?: t}") }
                     active = false
                 }
             }
@@ -205,6 +215,32 @@ object AsrEngine {
 
         /** Posts a result, unless the dictation was cancelled. */
         private fun post(r: () -> Unit) = main.post { if (!cancelled) r() }
+
+        /** Opens the microphone: 16 kHz mono 16-bit (supported on every phone), trying a few audio sources. */
+        @SuppressLint("MissingPermission")
+        private fun openMic(): AudioRecord {
+            val fmt = AudioFormat.ENCODING_PCM_16BIT
+            val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, fmt)
+            val size = maxOf(if (min > 0) min else 0, CHUNK * 2 * 8)
+            var why = "Mic nahi khula"
+            for (src in intArrayOf(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.DEFAULT
+            )) {
+                val r = try { AudioRecord(src, RATE, AudioFormat.CHANNEL_IN_MONO, fmt, size) } catch (t: Throwable) {
+                    if (t is SecurityException) throw t
+                    why = "Mic error: ${t.message}"; Log.w(TAG, "AudioRecord src=$src", t); continue
+                }
+                if (r.state != AudioRecord.STATE_INITIALIZED) { r.release(); why = "Mic nahi mila (src $src)"; continue }
+                try { r.startRecording() } catch (t: Throwable) { r.release(); why = "Mic start error: ${t.message}"; continue }
+                if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    r.release(); why = "Mic busy hai (koi aur app use kar raha hai)"; continue
+                }
+                Log.i(TAG, "mic open: source=$src buffer=$size")
+                return r
+            }
+            throw IllegalStateException(why)
+        }
 
         /** Plays [path] (16 kHz mono 16-bit WAV) in real time as if it came from the microphone. */
         private fun recordFromWav(path: String) {
@@ -235,26 +271,23 @@ object AsrEngine {
             try {
                 val wav = debugWav
                 if (wav != null) { recordFromWav(wav); return }
-                val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT)
-                rec = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_FLOAT, maxOf(min, CHUNK * 4 * 4)
-                )
-                if (rec.state != AudioRecord.STATE_INITIALIZED) throw IllegalStateException("Mic nahi mila")
-                rec.startRecording()
-                if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IllegalStateException("Mic busy hai (koi aur app use kar raha hai)")
+                rec = openMic()
                 var total = 0
                 var quiet = 0
                 var speech = false
+                val pcm = ShortArray(CHUNK)
+                var loudest = 0f
                 while (active) {
-                    val buf = FloatArray(CHUNK)
                     var got = 0
                     while (got < CHUNK && active) {
-                        val r = rec.read(buf, got, CHUNK - got, AudioRecord.READ_BLOCKING)
+                        val r = rec.read(pcm, got, CHUNK - got)
                         if (r < 0) throw IllegalStateException("Mic read error $r")
+                        if (r == 0) Thread.sleep(5)
                         got += r
                     }
                     if (got == 0) continue
+                    val buf = FloatArray(CHUNK)
+                    for (i in 0 until got) buf[i] = pcm[i] / 32768f
                     var sum = 0.0
                     for (i in 0 until got) sum += buf[i] * buf[i]
                     val level = sqrt(sum / got).toFloat()
@@ -262,6 +295,10 @@ object AsrEngine {
                     val n = got
                     exec.execute { feed(buf, n) }
                     total += n
+                    if (level > loudest) loudest = level
+                    if (total == RATE * 3 && loudest == 0f) {
+                        post { l.onError("Mic se awaaz nahi aa rahi (koi aur app mic use kar raha hai ya mic privacy OFF hai)") }
+                    }
                     if (level >= VOICE_RMS) { speech = true; quiet = 0 } else quiet += n
                     val autoStop = quiet >= IDLE_OFF
                     if (autoStop && active) {
@@ -272,7 +309,8 @@ object AsrEngine {
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "record", t)
-                val msg = if (t is SecurityException) "Mic permission chahiye" else (t.message ?: "mic error")
+                val msg = if (t is SecurityException) "Mic permission chahiye: BoloType app kholke Allow karo" else (t.message ?: t.toString())
+                ErrorLog.add(ctx, "record: $t")
                 post { l.onError(msg) }
             } finally {
                 active = false
@@ -291,6 +329,7 @@ object AsrEngine {
             session = NativeAsr.sessionNew(model, code, 0)
             if (session == 0L) {
                 val e = NativeAsr.lastError()
+                ErrorLog.add(ctx, "session: $e")
                 post { l.onError(e) }
             }
         }
