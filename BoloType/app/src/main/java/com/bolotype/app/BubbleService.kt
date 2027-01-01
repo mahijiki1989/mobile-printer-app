@@ -284,6 +284,10 @@ class BubbleService : Service() {
     private val listener = object : DictationListener {
         private var lang = "hi"
         private var said = StringBuilder()
+        /** Whether the text goes into a field (then nothing is shown by the bubble) or only to the preview. */
+        private var inField = false
+
+        private fun acc() = BoloAccessibilityService.instance
 
         override fun onListening(listening: Boolean) {
             this@BubbleService.listening = listening
@@ -291,7 +295,13 @@ class BubbleService : Service() {
             icon?.setImageResource(if (listening) R.drawable.ic_stop else R.drawable.ic_mic)
             if (listening) {
                 said.setLength(0)
-                showPreview(if (Prefs.langMode(this@BubbleService) == LangMode.ENGLISH) "Listening… bolo" else "सुन रहा हूँ… बोलिए", hint = true)
+                acc()?.begin()
+                inField = acc()?.hasField() == true
+                if (inField) {
+                    preview?.visibility = View.GONE
+                } else {
+                    showPreview(if (Prefs.langMode(this@BubbleService) == LangMode.ENGLISH) "Listening… bolo" else "सुन रहा हूँ… बोलिए", hint = true)
+                }
             } else {
                 icon?.animate()?.cancel()
                 icon?.scaleX = 1f; icon?.scaleY = 1f
@@ -302,7 +312,6 @@ class BubbleService : Service() {
             icon?.background = idleBg()
             icon?.setImageResource(R.drawable.ic_mic)
             icon?.animate()?.scaleX(1f)?.scaleY(1f)?.setDuration(100)?.start()
-            if (said.isEmpty() && preview?.text?.startsWith("सुन") != false) showPreview("लिख रहा हूँ…", hint = true)
         }
 
         override fun onLanguage(code: String) {
@@ -316,6 +325,9 @@ class BubbleService : Service() {
         }
 
         override fun onPartial(text: String) {
+            // Live: the words appear in the field as they are spoken.
+            if (inField && acc()?.live(text, final = false, joinFirst = false) == true) return
+            inField = false
             val full = listOf(said.toString(), text).filter { it.isNotBlank() }.joinToString(" ")
             if (full.isNotBlank()) showPreview(full)
         }
@@ -323,10 +335,13 @@ class BubbleService : Service() {
         override fun onCommit(text: String, joinFirst: Boolean) {
             if (said.isNotEmpty() && !joinFirst) said.append(' ')
             said.append(text)
-            showPreview(said.toString())
-            val acc = BoloAccessibilityService.instance
-            val ok = acc != null && acc.insert(text, joinFirst)
-            if (!ok) {
+            val ok = acc()?.live(text, final = true, joinFirst = joinFirst) == true
+            if (ok) {
+                inField = true
+                preview?.visibility = View.GONE
+            } else {
+                inField = false
+                showPreview(said.toString())
                 if (unsent.isNotEmpty() && !joinFirst) unsent.append(' ')
                 unsent.append(text)
             }
@@ -346,9 +361,13 @@ class BubbleService : Service() {
                     else "Copy ho gaya (auto-type ke liye Accessibility ON karo)"
                 )
                 unsent.setLength(0)
+                hidePreviewSoon(2500)
+            } else if (said.isEmpty() && !inField) {
+                showPreview("Kuch sunai nahi diya", hint = true)
+                hidePreviewSoon(1200)
+            } else {
+                hidePreviewSoon(0)
             }
-            if (said.isEmpty()) showPreview("Kuch sunai nahi diya", hint = true)
-            hidePreviewSoon(if (said.isEmpty()) 1200 else 2500)
         }
     }
 
