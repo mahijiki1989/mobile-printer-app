@@ -23,18 +23,81 @@ pub fn class_name(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// The window with the keyboard focus inside the app in front (for knowing whether it is still the same field).
-pub fn focus_of(top: HWND) -> HWND {
+/// The foreground window itself (it may be an owned popup of an app's main window).
+pub fn raw_front() -> HWND {
+    unsafe { GetForegroundWindow() }
+}
+
+/// The top-level window of `h`.
+pub fn root(h: HWND) -> HWND {
+    if h.is_null() {
+        return h;
+    }
+    let r = unsafe { GetAncestor(h, GA_ROOTOWNER) };
+    if r.is_null() { h } else { r }
+}
+
+/// The window with the keyboard focus in the foreground thread, or null if unknown.
+pub fn focus_now() -> HWND {
     unsafe {
-        let tid = GetWindowThreadProcessId(top, null_mut());
         let mut gi: GUITHREADINFO = std::mem::zeroed();
         gi.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-        if GetGUIThreadInfo(tid, &mut gi) != 0 && !gi.hwndFocus.is_null() {
-            gi.hwndFocus
-        } else {
-            top
-        }
+        if GetGUIThreadInfo(0, &mut gi) != 0 { gi.hwndFocus } else { null_mut() }
     }
+}
+
+/// Whether the app of window `h` runs with more rights than we do (as administrator): Windows then drops our typing
+/// without saying so.
+pub fn elevated_above_us(h: HWND) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::*;
+    use windows_sys::Win32::System::Threading::*;
+    unsafe fn level(token: HANDLE) -> Option<u32> {
+        let mut buf = [0u8; 256];
+        let mut n = 0u32;
+        if GetTokenInformation(token, TokenIntegrityLevel, buf.as_mut_ptr() as _, buf.len() as u32, &mut n) == 0 {
+            return None;
+        }
+        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        let sid = label.Label.Sid;
+        let count = *GetSidSubAuthorityCount(sid) as u32;
+        if count == 0 {
+            return None;
+        }
+        Some(*GetSidSubAuthority(sid, count - 1))
+    }
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, &mut pid);
+        if pid == 0 {
+            return false;
+        }
+        let mut mine: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut mine) == 0 {
+            return false;
+        }
+        let my = level(mine);
+        CloseHandle(mine);
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if p.is_null() {
+            return false;
+        }
+        let mut tok: HANDLE = null_mut();
+        let ok = OpenProcessToken(p, TOKEN_QUERY, &mut tok) != 0;
+        CloseHandle(p);
+        if !ok {
+            // A process we may not even inspect: from a normal process that means an administrator one.
+            return my.is_some_and(|m| m < 0x3000);
+        }
+        let their = level(tok);
+        CloseHandle(tok);
+        matches!((my, their), (Some(m), Some(t)) if t > m)
+    }
+}
+
+/// The taskbar, tray and its menus: touching them does not mean leaving the app being typed into.
+pub fn is_shell(h: HWND) -> bool {
+    matches!(class_name(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland" | "#32768")
 }
 
 /// Whether text can be typed into this window: not the desktop, the taskbar or nothing.
@@ -68,8 +131,9 @@ fn key(vk: u16, scan: u16, flags: u32) -> INPUT {
 pub fn send(erase: usize, text: &str) -> bool {
     let mut v = Vec::with_capacity(erase * 2 + text.len() * 2);
     for _ in 0..erase {
-        v.push(key(VK_BACK, 0, 0));
-        v.push(key(VK_BACK, 0, KEYEVENTF_KEYUP));
+        let scan = unsafe { MapVirtualKeyW(VK_BACK as u32, MAPVK_VK_TO_VSC) } as u16;
+        v.push(key(VK_BACK, scan, 0));
+        v.push(key(VK_BACK, scan, KEYEVENTF_KEYUP));
     }
     for u in text.encode_utf16() {
         v.push(key(0, u, KEYEVENTF_UNICODE));

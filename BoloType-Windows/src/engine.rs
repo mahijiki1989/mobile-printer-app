@@ -5,7 +5,9 @@
 //! The typing side only has to make what it typed equal to that text.
 
 use std::io::Read;
-use std::sync::mpsc::Receiver;
+use crate::online::{self, Online};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 use tinyasr::{lid, Event, Files, Models, Options, Session, Word};
 
 pub const RATE: usize = 16_000;
@@ -41,7 +43,9 @@ impl Mode {
 
 pub enum Cmd {
     /// A new dictation. `fallback`: the language auto mode starts with ("hi" or "en").
-    Start { id: u32, mode: Mode, fallback: &'static str },
+    Start { id: u32, mode: Mode, fallback: &'static str, online: Option<Online> },
+    /// The online engine's text for sentence `seg` (internal).
+    Online { id: u32, gen: u32, seg: usize, text: Result<String, String> },
     /// Mono 16 kHz audio of dictation `id`.
     Audio { id: u32, samples: Vec<f32> },
     /// Finish: the last words are written.
@@ -64,6 +68,8 @@ pub enum Out {
     /// Auto mode was sure of this language: start with it next time.
     AutoLang(&'static str),
     Error { id: u32, message: String },
+    /// The online engine failed (no internet, bad key); the offline text stays.
+    OnlineError { id: u32, message: String },
     /// No speech for a long time: the dictation turned itself off.
     IdleOff { id: u32 },
     /// Only silence for the first seconds: the microphone may be blocked.
@@ -128,8 +134,18 @@ struct Dict<'a> {
     auto: bool,
     lang: &'static str,
     sess: Option<Session<'a>>,
-    /// Final words.
-    fin: String,
+    /// Final sentences (text, joined to the previous one without a space).
+    segs: Vec<(String, bool)>,
+    /// Changes when the sentences are thrown away (language switch), so late online answers are ignored.
+    gen: u32,
+    online: Option<Online>,
+    me: Sender<Cmd>,
+    /// Audio of the current session from sample `cut` on, not yet sent online.
+    sess_audio: Vec<f32>,
+    cut: usize,
+    pending: usize,
+    finishing: Option<Instant>,
+    online_err: bool,
     /// Words not final yet.
     partial: String,
     /// Audio kept while the language may still change (auto mode).
@@ -140,8 +156,25 @@ struct Dict<'a> {
     total: usize,
     sess_len: usize,
     quiet: usize,
+    /// Samples with voice (auto mode checks the language after enough of them).
+    voiced: usize,
     loud: bool,
     sent: String,
+}
+
+/// "." after Devanagari becomes the Hindi full stop "।".
+fn hindi_stops(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut prev: Option<char> = None;
+    for c in t.chars() {
+        if c == '.' && prev.is_some_and(|p| ('\u{0900}'..='\u{097F}').contains(&p)) {
+            out.push('।');
+        } else {
+            out.push(c);
+        }
+        prev = Some(c);
+    }
+    out
 }
 
 fn session<'a>(eng: &'a Engine, lang: &str) -> Result<Session<'a>, String> {
@@ -182,17 +215,14 @@ impl<'a> Dict<'a> {
                     if t.is_empty() || drop_commits {
                         continue;
                     }
-                    if !self.fin.is_empty() && !join {
-                        self.fin.push(' ');
-                    }
-                    self.fin.push_str(&t);
+                    self.segs.push((t, join));
                     committed = true;
+                    let start = w.first().map(|w| w.start).unwrap_or(0.0);
+                    let end = w.last().map(|w| w.end).unwrap_or(0.0);
+                    self.send_online(self.segs.len() - 1, start, end);
                 }
-                Event::Replace(w) => {
-                    let (t, _) = self.words(&w);
-                    self.fin = t;
-                    committed = true;
-                }
+                // Only sent with tinypar, which is not loaded; it would also cover this session only.
+                Event::Replace(_) => {}
                 Event::Partial { open, tail } => {
                     let (o, _) = self.words(&open);
                     let (t, tj) = self.words(&tail);
@@ -215,16 +245,86 @@ impl<'a> Dict<'a> {
         }
     }
 
+    fn fin(&self) -> String {
+        let mut s = String::new();
+        for (t, join) in &self.segs {
+            if t.is_empty() {
+                continue;
+            }
+            if !s.is_empty() && !join && !t.starts_with(['.', ',', '!', '?', '।', ';', ':']) {
+                s.push(' ');
+            }
+            s.push_str(t);
+        }
+        s
+    }
+
+    /// Sends the audio of sentence `seg`, from `start_s` to `end_s` s of the session, to the online engine. The
+    /// silence before it is left out.
+    fn send_online(&mut self, seg: usize, start_s: f32, end_s: f32) {
+        let Some(cfg) = self.online.clone() else { return };
+        let end = (((end_s + 0.35) * RATE as f32) as usize).min(self.sess_len);
+        if end <= self.cut {
+            return;
+        }
+        let start = (((start_s - 0.3).max(0.0) * RATE as f32) as usize).clamp(self.cut, end);
+        let skip = (start - self.cut).min(self.sess_audio.len());
+        self.sess_audio.drain(..skip);
+        self.cut = start;
+        let take = (end - self.cut).min(self.sess_audio.len());
+        let audio: Vec<f32> = self.sess_audio.drain(..take).collect();
+        self.cut = end;
+        if audio.len() < RATE * 3 / 10 {
+            return;
+        }
+        self.pending += 1;
+        let (id, gen, lang, me) = (self.id, self.gen, self.lang, self.me.clone());
+        let hint = self.segs[seg].0.clone();
+        std::thread::spawn(move || {
+            let text = online::transcribe(&cfg, &audio, lang, &hint);
+            let _ = me.send(Cmd::Online { id, gen, seg, text });
+        });
+    }
+
+    /// The online engine's answer for a sentence.
+    fn online_text(&mut self, gen: u32, seg: usize, text: Result<String, String>, out: &dyn Fn(Out)) {
+        if gen != self.gen {
+            return;
+        }
+        self.pending = self.pending.saturating_sub(1);
+        match text {
+            Ok(t) => {
+                let Some(s) = self.segs.get_mut(seg) else { return };
+                let mut t = t.trim().to_string();
+                if self.lang == "hi" {
+                    t = hindi_stops(&t);
+                }
+                // Whisper can invent words from noise: keep the offline text if the answer is empty or far longer.
+                if !t.is_empty() && t.chars().count() <= s.0.chars().count() * 3 + 20 {
+                    s.0 = t;
+                }
+            }
+            Err(e) => {
+                if !self.online_err {
+                    self.online_err = true;
+                    out(Out::OnlineError { id: self.id, message: e });
+                }
+            }
+        }
+        self.send_text(out);
+    }
+
     fn text(&self) -> String {
+        let fin = self.fin();
         let p = self.partial.trim();
         if p.is_empty() {
-            self.fin.clone()
-        } else if self.fin.is_empty() {
+            fin
+        } else if fin.is_empty() {
             p.to_string()
         } else if p.starts_with(['.', ',', '!', '?', '।', ';', ':']) {
-            format!("{}{}", self.fin, p)
+            format!("{fin}{p}")
         } else {
-            format!("{} {}", self.fin, p)
+            format!("{fin} {p}")
         }
     }
 
@@ -241,6 +341,7 @@ impl<'a> Dict<'a> {
         out(Out::Level { id: self.id, level: rms });
         if rms >= VOICE_RMS {
             self.quiet = 0;
+            self.voiced += x.len();
         } else {
             self.quiet += x.len();
         }
@@ -254,6 +355,9 @@ impl<'a> Dict<'a> {
         if !self.locked {
             self.audio.extend_from_slice(x);
         }
+        if self.online.is_some() {
+            self.sess_audio.extend_from_slice(x);
+        }
         if let Some(s) = self.sess.as_mut() {
             let ev = s.push(x);
             self.sess_len += x.len();
@@ -261,18 +365,20 @@ impl<'a> Dict<'a> {
         }
         if !self.locked {
             if let Some(&(at, p)) = CHECKS.get(self.next_check) {
-                if self.audio.len() >= at {
+                if self.voiced >= at {
                     self.next_check += 1;
                     self.detect(p, self.next_check == CHECKS.len(), out);
                 }
             }
         }
         // A long session is renewed while nothing is open: its words are all final.
-        if self.sess_len >= RENEW_AFTER && self.partial.is_empty() && self.locked {
+        if self.sess_len >= RENEW_AFTER && self.partial.is_empty() && self.locked && self.quiet >= RATE / 2 {
             match session(self.eng, self.lang) {
                 Ok(s) => {
                     self.sess = Some(s);
                     self.sess_len = 0;
+                    self.sess_audio.clear();
+                    self.cut = 0;
                 }
                 Err(e) => out(Out::Error { id: self.id, message: e }),
             }
@@ -292,8 +398,14 @@ impl<'a> Dict<'a> {
         let guess = r.is_some() && last && p >= 0.4;
         if (confident || guess) && code != self.lang {
             self.lang = code;
-            self.fin.clear();
+            self.segs.clear();
+            self.gen += 1;
+            self.pending = 0;
             self.partial.clear();
+            if self.online.is_some() {
+                self.sess_audio = self.audio.clone();
+            }
+            self.cut = 0;
             out(Out::Lang { id: self.id, lang: code });
             match session(self.eng, code) {
                 Ok(mut s) => {
@@ -322,7 +434,7 @@ impl<'a> Dict<'a> {
             self.detect(0.6, true, out);
         }
         // With nothing open, finish() has only silence left, from which the Hindi model can invent a phrase.
-        let nothing_open = self.partial.trim().is_empty();
+        let nothing_open = self.partial.trim().is_empty() && self.quiet >= RATE / 2;
         if let Some(mut s) = self.sess.take() {
             let ev = s.finish();
             self.handle(ev, nothing_open);
@@ -336,7 +448,7 @@ impl<'a> Dict<'a> {
 }
 
 /// The engine thread: loads the models, then runs dictations one after the other.
-pub fn run(rx: Receiver<Cmd>, out: impl Fn(Out)) {
+pub fn run(rx: Receiver<Cmd>, me: Sender<Cmd>, out: impl Fn(Out)) {
     let eng = match Engine::load() {
         Ok(e) => e,
         Err(e) => {
@@ -358,10 +470,25 @@ pub fn run(rx: Receiver<Cmd>, out: impl Fn(Out)) {
     out(Out::Loaded);
     let out = &out as &dyn Fn(Out);
     let mut cur: Option<Dict> = None;
-    while let Ok(c) = rx.recv() {
+    loop {
+        // A finished dictation waits up to 6 s for the online engine's last answers.
+        if cur.as_ref().is_some_and(|d| d.finishing.is_some_and(|t| d.pending == 0 || t.elapsed() > Duration::from_secs(6))) {
+            let d = cur.take().unwrap();
+            out(Out::Ended { id: d.id });
+        }
+        let c = match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(c) => c,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
         match c {
             Cmd::Quit => return,
-            Cmd::Start { id, mode, fallback } => {
+            Cmd::Online { id, gen, seg, text } => {
+                if let Some(d) = cur.as_mut().filter(|d| d.id == id) {
+                    d.online_text(gen, seg, text, out);
+                }
+            }
+            Cmd::Start { id, mode, fallback, online } => {
                 if let Some(d) = cur.take() {
                     out(Out::Ended { id: d.id });
                 }
@@ -385,7 +512,15 @@ pub fn run(rx: Receiver<Cmd>, out: impl Fn(Out)) {
                     auto: mode == Mode::Auto,
                     lang,
                     sess,
-                    fin: String::new(),
+                    segs: Vec::new(),
+                    gen: 0,
+                    online,
+                    me: me.clone(),
+                    sess_audio: Vec::new(),
+                    cut: 0,
+                    pending: 0,
+                    finishing: None,
+                    online_err: false,
                     partial: String::new(),
                     audio: Vec::new(),
                     locked: mode != Mode::Auto,
@@ -394,28 +529,31 @@ pub fn run(rx: Receiver<Cmd>, out: impl Fn(Out)) {
                     total: 0,
                     sess_len: 0,
                     quiet: 0,
+                    voiced: 0,
                     loud: false,
                     sent: String::new(),
                 });
             }
             Cmd::Audio { id, samples } => {
-                if let Some(d) = cur.as_mut().filter(|d| d.id == id) {
+                if let Some(d) = cur.as_mut().filter(|d| d.id == id && d.finishing.is_none()) {
                     if !d.push(&samples, out) {
                         d.finish(out);
                         out(Out::IdleOff { id });
-                        out(Out::Ended { id });
-                        cur = None;
+                        d.finishing = Some(Instant::now());
                     }
                 }
             }
             Cmd::Stop { id } => {
-                if let Some(mut d) = cur.take_if(|d| d.id == id) {
+                if let Some(d) = cur.as_mut().filter(|d| d.id == id && d.finishing.is_none()) {
                     d.finish(out);
-                    out(Out::Ended { id });
+                    d.finishing = Some(Instant::now());
                 }
             }
             Cmd::Cancel { id } => {
-                if cur.as_ref().is_some_and(|d| d.id == id) {
+                if let Some(d) = cur.as_ref().filter(|d| d.id == id) {
+                    if d.auto && d.sure {
+                        out(Out::AutoLang(d.lang));
+                    }
                     cur = None;
                     out(Out::Ended { id });
                 }

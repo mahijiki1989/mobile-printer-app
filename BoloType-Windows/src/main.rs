@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod engine;
+mod online;
 mod resample;
 mod typer;
 mod wav;
@@ -10,13 +11,14 @@ mod win;
 
 /// Transcribes a WAV file the way a live dictation would (audio in small pieces), typing into a simulated field.
 /// Returns the field's text and how many characters were erased on the way.
-pub fn simulate(path: &str, mode: engine::Mode, chunk: usize, stop_after: bool) -> Result<(String, usize, Vec<String>), String> {
+pub fn simulate(path: &str, mode: engine::Mode, chunk: usize, stop_after: bool, online: Option<online::Online>) -> Result<(String, usize, Vec<String>), String> {
     use engine::{Cmd, Out};
     let audio = wav::read(path)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let (otx, orx) = std::sync::mpsc::channel();
-    let t = std::thread::spawn(move || engine::run(rx, move |o| { let _ = otx.send(o); }));
-    tx.send(Cmd::Start { id: 1, mode, fallback: "hi" }).unwrap();
+    let me = tx.clone();
+    let t = std::thread::spawn(move || engine::run(rx, me, move |o| { let _ = otx.send(o); }));
+    tx.send(Cmd::Start { id: 1, mode, fallback: "hi", online }).unwrap();
     for c in audio.chunks(chunk) {
         tx.send(Cmd::Audio { id: 1, samples: c.to_vec() }).unwrap();
     }
@@ -55,7 +57,8 @@ fn cli() -> Option<i32> {
     let outp = a.get(i + 2).filter(|s| !s.starts_with("--")).cloned();
     let mode = engine::Mode::from_key(a.iter().position(|x| x == "--lang").and_then(|k| a.get(k + 1)).map(|s| s.as_str()).unwrap_or("hi"));
     let t0 = std::time::Instant::now();
-    let res = simulate(&wavp, mode, 480, true);
+    let online = std::env::var("BOLO_ONLINE_KEY").ok().map(|k| online::Online::groq(&k));
+    let res = simulate(&wavp, mode, 480, true, online);
     let report = match res {
         Ok((text, erased, log)) => format!("OK {:.1}s erased={erased}\n{}\n{text}\n", t0.elapsed().as_secs_f32(), log.join("\n")),
         Err(e) => format!("ERROR {e}\n"),

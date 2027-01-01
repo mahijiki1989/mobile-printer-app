@@ -42,6 +42,41 @@ const HELP: &str = "BoloType \u{2014} bolo aur likho (bina internet)\n\n\
 \u{2022} Admin wale apps (jaise Task Manager) mein Windows typing nahi karne deta.\n\
 \u{2022} Mic se awaaz na aaye: Settings > Privacy > Microphone mein \"desktop apps\" ko allow karo.";
 
+const ONLINE_HELP: &str = "Online engine: Whisper Large-v3 (Groq par, free)\n\n\
+1. OK dabao: browser mein console.groq.com/keys khulega.\n\
+2. Google ya email se free account banao.\n\
+3. \"Create API Key\" dabao, key copy karo (Ctrl+C).\n\
+4. BoloType bubble pe right-click > \"Online key daalo\" dabao.\n\n\
+Phir jab internet hoga, aap ke har bole hue sentence ko Whisper aur achha likhega (offline wala turant likhta hai, Whisper ~1 second mein use sudhaar deta hai). Internet nahi hoga toh offline engine hi likhega.\n\n\
+Aapki awaaz sirf tab Groq ko jaati hai jab online engine ON ho.";
+
+/// The text on the clipboard.
+fn clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::*;
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT as u32);
+        let mut out = None;
+        if !h.is_null() {
+            let p = GlobalLock(h as _) as *const u16;
+            if !p.is_null() {
+                let mut n = 0;
+                while *p.add(n) != 0 && n < 4096 {
+                    n += 1;
+                }
+                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
+                GlobalUnlock(h as _);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -52,11 +87,23 @@ fn copy_w(dst: &mut [u16], s: &str) {
     dst[v.len()] = 0;
 }
 
+/// Portable: settings live in "BoloType-data" next to the exe; only if that folder can't be written (Program Files),
+/// in %APPDATA%\\BoloType.
 fn data_dir() -> std::path::PathBuf {
-    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let d = base.join("BoloType");
-    let _ = std::fs::create_dir_all(&d);
-    d
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("BoloType-data"))) {
+            if std::fs::create_dir_all(&d).is_ok() && std::fs::write(d.join(".write-test"), b"ok").is_ok() {
+                let _ = std::fs::remove_file(d.join(".write-test"));
+                return d;
+            }
+        }
+        let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let d = base.join("BoloType");
+        let _ = std::fs::create_dir_all(&d);
+        d
+    })
+    .clone()
 }
 
 fn log(msg: &str) {
@@ -77,6 +124,9 @@ struct Settings {
     pos: Option<(i32, i32)>,
     hidden: bool,
     welcomed: bool,
+    /// The online engine (Groq Whisper): the user's key, and whether to use it.
+    online_key: String,
+    use_online: bool,
 }
 
 impl Settings {
@@ -85,7 +135,7 @@ impl Settings {
     }
 
     fn load() -> Settings {
-        let mut s = Settings { mode: Mode::Hindi, last_auto: "hi", pos: None, hidden: false, welcomed: false };
+        let mut s = Settings { mode: Mode::Hindi, last_auto: "hi", pos: None, hidden: false, welcomed: false, online_key: String::new(), use_online: false };
         let text = std::fs::read_to_string(Self::path()).unwrap_or_default();
         let (mut x, mut y) = (None, None);
         for line in text.lines() {
@@ -97,6 +147,8 @@ impl Settings {
                 "y" => y = v.trim().parse().ok(),
                 "hidden" => s.hidden = v.trim() == "1",
                 "welcomed" => s.welcomed = v.trim() == "1",
+                "online_key" => s.online_key = v.trim().to_string(),
+                "use_online" => s.use_online = v.trim() == "1",
                 _ => {}
             }
         }
@@ -107,7 +159,15 @@ impl Settings {
     }
 
     fn save(&self) {
-        let mut t = format!("mode={}\nlast_auto={}\nhidden={}\nwelcomed={}\n", self.mode.key(), self.last_auto, self.hidden as u8, self.welcomed as u8);
+        let mut t = format!(
+            "mode={}\nlast_auto={}\nhidden={}\nwelcomed={}\nuse_online={}\nonline_key={}\n",
+            self.mode.key(),
+            self.last_auto,
+            self.hidden as u8,
+            self.welcomed as u8,
+            self.use_online as u8,
+            self.online_key
+        );
         if let Some((x, y)) = self.pos {
             t += &format!("x={x}\ny={y}\n");
         }
@@ -150,7 +210,14 @@ struct App {
     id: u32,
     mic: Option<audio::Mic>,
     target: HWND,
+    /// The foreground window itself at the start, and the window with the keyboard focus then.
+    target_raw: HWND,
     target_focus: HWND,
+    /// The last app in front that can be typed into (for starting from the menu or the tray).
+    last_app: HWND,
+    in_menu: bool,
+    /// The engine said the dictation is over; the last words may still wait to be typed.
+    ended: bool,
     /// What this dictation typed, and what it should show.
     typed: String,
     want: String,
@@ -278,6 +345,13 @@ unsafe fn make_icon(n: usize) -> HICON {
     icon
 }
 
+/// If BoloType starts with Windows but the exe was moved, point the entry at this exe.
+fn fix_startup_path() {
+    if startup_on() {
+        set_startup(true);
+    }
+}
+
 fn startup_on() -> bool {
     let mut size = 0u32;
     unsafe { RegGetValueW(HKEY_CURRENT_USER, w(RUN_KEY).as_ptr(), w("BoloType").as_ptr(), RRF_RT_REG_SZ, null_mut(), null_mut(), &mut size) == ERROR_SUCCESS }
@@ -398,15 +472,22 @@ impl App {
             self.notify("BoloType", &format!("Model load nahi hua: {e}"));
             return;
         }
-        let t = keys::front();
+        let raw = keys::raw_front();
+        let t = keys::root(raw);
         if !keys::can_type_into(t) {
             self.notify("Pehle jahan likhna hai wahan click karo", "Notepad, Word, browser... jahan cursor ho wahan click karke phir bubble dabao.");
+            return;
+        }
+        if keys::elevated_above_us(t) {
+            self.notify("Is app mein likh nahi sakta", "Ye app administrator (admin) ke roop mein chal raha hai, Windows typing nahi karne deta. BoloType ko bhi \"Run as administrator\" se kholo.");
             return;
         }
         self.id += 1;
         let id = self.id;
         self.target = t;
-        self.target_focus = keys::focus_of(t);
+        self.target_raw = raw;
+        self.target_focus = keys::focus_now();
+        self.ended = false;
         self.typed.clear();
         self.want.clear();
         self.lead = None;
@@ -424,7 +505,8 @@ impl App {
             }
         }
         log(&format!("start {id} into {}", keys::class_name(t)));
-        let _ = self.tx.send(Cmd::Start { id, mode: self.s.mode, fallback: self.s.last_auto });
+        let online = (self.s.use_online && !self.s.online_key.is_empty()).then(|| crate::online::Online::groq(&self.s.online_key));
+        let _ = self.tx.send(Cmd::Start { id, mode: self.s.mode, fallback: self.s.last_auto, online });
         self.lang_now = match self.s.mode {
             Mode::Hindi => "hi",
             Mode::English => "en",
@@ -449,8 +531,13 @@ impl App {
     fn done(&mut self) {
         self.mic = None;
         self.st = St::Idle;
-        self.last_field = (self.target, self.target_focus);
-        self.last_char = self.typed.chars().last().or(self.last_char);
+        let field = (self.target, self.target_focus);
+        self.last_char = match self.typed.chars().last() {
+            Some(c) => Some(c),
+            None if self.last_field == field => self.last_char,
+            None => None,
+        };
+        self.last_field = field;
         self.level = 0.0;
         self.redraw();
     }
@@ -467,14 +554,41 @@ impl App {
         self.notify("Ruk gaya", why);
     }
 
+    /// Whether the field being typed into is still in front: Some(true) yes, Some(false) it went away, None not
+    /// known right now (switching windows, the menu or the taskbar is open).
+    fn target_here(&self) -> Option<bool> {
+        if self.in_menu {
+            return None;
+        }
+        if keys::minimized(self.target) {
+            return Some(false);
+        }
+        let raw = keys::raw_front();
+        if raw.is_null() {
+            return None;
+        }
+        if raw == self.target_raw {
+            let f = keys::focus_now();
+            return if f.is_null() || self.target_focus.is_null() { None } else { Some(f == self.target_focus) };
+        }
+        let r = keys::root(raw);
+        if keys::is_shell(raw) || r == self.main || r == self.bubble {
+            return None;
+        }
+        Some(false)
+    }
+
     fn flush(&mut self) {
         if self.st == St::Idle || self.want == self.typed {
             return;
         }
-        let f = keys::front();
-        if f != self.target || keys::minimized(self.target) {
-            self.pause("App badal gaya ya minimize hua \u{2014} wapas aakar cursor lagao aur bubble dabao.");
-            return;
+        match self.target_here() {
+            None => return,
+            Some(false) => {
+                self.pause("App badal gaya ya minimize hua \u{2014} wapas aakar cursor lagao aur bubble dabao.");
+                return;
+            }
+            Some(true) => {}
         }
         if keys::modifiers_down() {
             return; // the tick tries again
@@ -551,6 +665,10 @@ impl App {
                 log(&format!("error: {message}"));
                 self.notify("BoloType", &message);
             }
+            Out::OnlineError { id, message } if id == self.id => {
+                log(&format!("online: {message}"));
+                self.notify("Online engine nahi chala \u{2014} offline se likh raha hoon", &message);
+            }
             Out::Silent { id } if id == self.id => {
                 self.notify("Mic se awaaz nahi aa rahi", "Settings > Privacy > Microphone mein \"Let desktop apps access your microphone\" ON karo, ya sahi mic chuno.");
             }
@@ -559,11 +677,22 @@ impl App {
             }
             Out::Ended { id } if id == self.id => {
                 if self.st != St::Idle {
+                    self.ended = true;
                     self.flush();
-                    self.done();
+                    if self.typed == self.want {
+                        self.done();
+                    }
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Every 250 ms: remembers the last app in front that can be typed into.
+    fn watch(&mut self) {
+        let t = keys::front();
+        if keys::can_type_into(t) {
+            self.last_app = keys::raw_front();
         }
     }
 
@@ -579,15 +708,19 @@ impl App {
             self.peak = 0.0;
         }
         if self.st != St::Idle {
-            let f = keys::front();
-            if !f.is_null() && (f != self.target || keys::minimized(self.target)) {
+            if self.target_here() == Some(false) {
                 self.pause("App badal gaya ya minimize hua \u{2014} wapas aakar cursor lagao aur bubble dabao.");
             } else {
                 self.flush();
             }
         }
-        if self.st == St::Finishing && self.since.elapsed().as_secs() >= 8 {
-            self.done();
+        if self.st == St::Finishing {
+            if self.ended && self.typed == self.want {
+                self.done();
+            } else if self.since.elapsed().as_secs() >= 20 {
+                let _ = self.tx.send(Cmd::Cancel { id: self.id });
+                self.done();
+            }
         }
         self.redraw();
         let busy = self.st != St::Idle || (!self.loaded && self.load_failed.is_none());
@@ -630,6 +763,11 @@ impl App {
             item(MF_STRING | chk(self.s.mode == Mode::English), 11, "English");
             item(MF_STRING | chk(self.s.mode == Mode::Auto), 12, "Auto (हिंदी / English)");
             item(MF_SEPARATOR, 0, "");
+            let has_key = !self.s.online_key.is_empty();
+            item(MF_STRING | chk(self.s.use_online && has_key), 30, "Online engine (Whisper) \u{2014} internet ho toh behtar likhe");
+            item(MF_STRING, 31, if has_key { "Online key badlo (copy karke yahan dabao)" } else { "Online key daalo (copy karke yahan dabao)" });
+            item(MF_STRING, 32, "Free online key kaise le?");
+            item(MF_SEPARATOR, 0, "");
             item(MF_STRING, 20, if self.s.hidden { "Bubble dikhao" } else { "Bubble chhupao" });
             item(MF_STRING | chk(startup_on()), 21, "Windows ke saath chalu karo");
             item(MF_STRING, 22, "Mic settings kholo");
@@ -643,7 +781,13 @@ impl App {
 
 /// Shows the menu at the cursor and runs the chosen item.
 fn popup_menu() {
-    let Some((m, main)) = with(|a| (a.menu(), a.main)) else { return };
+    let Some((m, main, prev)) = with(|a| {
+        a.in_menu = true;
+        let prev = if a.st != St::Idle { a.target_raw } else { a.last_app };
+        (a.menu(), a.main, prev)
+    }) else {
+        return;
+    };
     let cmd = unsafe {
         SetForegroundWindow(main);
         let mut pt: POINT = std::mem::zeroed();
@@ -651,8 +795,13 @@ fn popup_menu() {
         let c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, main, null());
         PostMessageW(main, WM_NULL, 0, 0);
         DestroyMenu(m);
+        // Give the focus back to the app being typed into (we may: we are in front now).
+        if !prev.is_null() && IsWindow(prev) != 0 && IsIconic(prev) == 0 {
+            SetForegroundWindow(prev);
+        }
         c
     };
+    with(|a| a.in_menu = false);
     match cmd {
         1 => {
             with(|a| a.toggle());
@@ -673,6 +822,35 @@ fn popup_menu() {
             });
         }
         21 => set_startup(!startup_on()),
+        30 => {
+            with(|a| {
+                if a.s.online_key.is_empty() {
+                    a.notify("Pehle online key daalo", "Groq ki free key copy karo, phir menu mein \"Online key daalo\" dabao.");
+                } else {
+                    a.s.use_online = !a.s.use_online;
+                    a.s.save();
+                    a.notify("Online engine", if a.s.use_online { "ON: internet hoga toh Whisper se behtar likhega, nahi toh offline." } else { "OFF: sirf offline engine." });
+                }
+            });
+        }
+        31 => {
+            let key = clipboard_text().unwrap_or_default();
+            let key = key.trim().to_string();
+            with(|a| {
+                if key.len() >= 20 && !key.contains(char::is_whitespace) {
+                    a.s.online_key = key;
+                    a.s.use_online = true;
+                    a.s.save();
+                    a.notify("Online key save ho gayi", "Online engine ON hai. Internet hoga toh har sentence Whisper se behtar likha jaayega.");
+                } else {
+                    a.notify("Clipboard mein key nahi mili", "console.groq.com/keys se key banao, use copy karo (Ctrl+C), phir ye option dabao.");
+                }
+            });
+        }
+        32 => unsafe {
+            MessageBoxW(null_mut(), w(ONLINE_HELP).as_ptr(), w("BoloType \u{2014} online engine").as_ptr(), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+            ShellExecuteW(null_mut(), w("open").as_ptr(), w("https://console.groq.com/keys").as_ptr(), null(), null(), SW_SHOWNORMAL);
+        },
         22 => unsafe {
             ShellExecuteW(null_mut(), w("open").as_ptr(), w("ms-settings:privacy-microphone").as_ptr(), null(), null(), SW_SHOWNORMAL);
         },
@@ -687,16 +865,26 @@ fn popup_menu() {
 }
 
 static mut TASKBAR_CREATED: u32 = 0;
+static BUBBLE: std::sync::atomic::AtomicPtr<core::ffi::c_void> = std::sync::atomic::AtomicPtr::new(null_mut());
+const WATCH: usize = 2;
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let is_bubble = with(|a| a.bubble == h).unwrap_or(false);
+    let is_bubble = h == BUBBLE.load(std::sync::atomic::Ordering::Relaxed);
     match msg {
         WM_ENGINE => {
             with(|a| a.drain());
             return 0;
         }
         WM_TIMER => {
-            with(|a| a.tick());
+            if wp == WATCH {
+                with(|a| a.watch());
+            } else {
+                with(|a| a.tick());
+            }
+            return 0;
+        }
+        WM_CAPTURECHANGED if is_bubble => {
+            with(|a| a.drag = None);
             return 0;
         }
         WM_HOTKEY => {
@@ -851,17 +1039,29 @@ pub fn run() {
             hinst,
             null(),
         );
+        BUBBLE.store(bubble, std::sync::atomic::Ordering::Relaxed);
         let dpi = GetDpiForWindow(bubble);
         let scale = if dpi == 0 { 1.0 } else { (dpi as f32 / 96.0).max(1.0) };
+        // Place it again at its real size, inside the screen.
+        let n = draw::size(scale) as i32;
+        if let Some(wa) = work_area_at(x + n0 / 2, y + n0 / 2) {
+            if s.pos.is_none() {
+                x = wa.right - n - 12;
+            }
+            x = x.clamp(wa.left, (wa.right - n).max(wa.left));
+            y = y.clamp(wa.top, (wa.bottom - n).max(wa.top));
+        }
+        SetWindowPos(bubble, null_mut(), x, y, n, n, SWP_NOZORDER | SWP_NOACTIVATE);
 
         let (tx, rx) = channel::<Cmd>();
+        let me = tx.clone();
         let (evtx, evrx) = channel::<Ev>();
         let etx = evtx.clone();
         let mainv = main as isize;
         std::thread::Builder::new()
             .name("bolo-asr".into())
             .spawn(move || {
-                engine::run(rx, move |o| {
+                engine::run(rx, me, move |o| {
                     let _ = etx.send(Ev::Engine(o));
                     PostMessageW(mainv as HWND, WM_ENGINE, 0, 0);
                 })
@@ -893,7 +1093,11 @@ pub fn run() {
             id: 0,
             mic: None,
             target: null_mut(),
+            target_raw: null_mut(),
             target_focus: null_mut(),
+            last_app: null_mut(),
+            in_menu: false,
+            ended: false,
             typed: String::new(),
             want: String::new(),
             lead: None,
@@ -917,6 +1121,8 @@ pub fn run() {
             a.tray(NIM_ADD);
             a.redraw();
             a.set_timer(true);
+            SetTimer(a.main, WATCH, 250, None);
+            fix_startup_path();
             if !hidden {
                 ShowWindow(a.bubble, SW_SHOWNOACTIVATE);
             }
