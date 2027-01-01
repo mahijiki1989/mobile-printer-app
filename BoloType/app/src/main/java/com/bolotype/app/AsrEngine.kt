@@ -39,10 +39,11 @@ object AsrEngine {
     private const val RATE = 16000
     private const val CHUNK = 1600 // 100 ms
 
-    /** Auto-stop: this long quiet after speech, or this long with no speech at all. */
-    private const val SILENCE_AFTER_SPEECH = RATE * 6
-    private const val SILENCE_NO_SPEECH = RATE * 9
-    private const val MAX_LEN = RATE * 300
+    /**
+     * Continuous dictation: pauses never stop it; the text stays and speech after a pause continues it. Only a mic
+     * left on by mistake is switched off: after this long with no speech at all.
+     */
+    private const val IDLE_OFF = RATE * 60 * 5
     private const val VOICE_RMS = 0.008f
 
     private val main = Handler(Looper.getMainLooper())
@@ -262,7 +263,7 @@ object AsrEngine {
                     exec.execute { feed(buf, n) }
                     total += n
                     if (level >= VOICE_RMS) { speech = true; quiet = 0 } else quiet += n
-                    val autoStop = (speech && quiet >= SILENCE_AFTER_SPEECH) || (!speech && quiet >= SILENCE_NO_SPEECH) || total >= MAX_LEN
+                    val autoStop = quiet >= IDLE_OFF
                     if (autoStop && active) {
                         Log.i(TAG, "auto-stop after ${total / RATE}s (speech=$speech)")
                         active = false
