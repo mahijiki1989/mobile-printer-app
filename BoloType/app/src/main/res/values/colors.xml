@@ -1,0 +1,12 @@
+<resources>
+    <color name="bg">#FF0F0B1E</color>
+    <color name="card">#FF1C1633</color>
+    <color name="card2">#FF2A2248</color>
+    <color name="accent">#FF8B5CF6</color>
+    <color name="accent2">#FFEC4899</color>
+    <color name="ok">#FF22C55E</color>
+    <color name="warn">#FFF59E0B</color>
+    <color name="text">#FFF5F3FF</color>
+    <color name="muted">#FFA59FC4</color>
+    <color name="rec">#FFEF4444</color>
+</resources>

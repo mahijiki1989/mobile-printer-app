@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">BoloType</string>
+    <string name="ime_name">BoloType Voice Keyboard</string>
+    <string name="acc_desc">BoloType: bubble se bola hua text kisi bhi app ke text box mein type karta hai. Ye sirf focused text box dhundta hai jab likhna ho; aur kuch nahi padhta, kuch bhi internet pe nahi bhejta (poora offline).</string>
+    <string name="acc_label">BoloType Bubble Typing</string>
+</resources>

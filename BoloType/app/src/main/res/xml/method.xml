@@ -1,0 +1,6 @@
+<input-method xmlns:android="http://schemas.android.com/apk/res/android"
+    android:settingsActivity="com.bolotype.app.MainActivity"
+    android:supportsSwitchingToNextInputMethod="true">
+    <subtype android:label="हिंदी / English (Voice)" android:imeSubtypeLocale="hi_IN"
+        android:imeSubtypeMode="keyboard" android:isAsciiCapable="true"/>
+</input-method>
