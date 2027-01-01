@@ -39,6 +39,7 @@ object GoogleSpeech {
         private var sr: SpeechRecognizer? = null
         private var finishing = false
         private var ended = false
+        private var failures = 0
         private val lang = when (mode) { LangMode.ENGLISH -> "en-IN"; else -> "hi-IN" }
 
         fun begin() {
@@ -94,11 +95,17 @@ object GoogleSpeech {
         private fun text(b: Bundle?): String =
             b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: ""
 
-        override fun onPartialResults(b: Bundle?) { if (!ended) l.onPartial(text(b)) }
+        override fun onPartialResults(b: Bundle?) {
+            if (ended) return
+            val t = text(b)
+            if (t.isNotEmpty()) failures = 0
+            l.onPartial(t)
+        }
 
         override fun onResults(b: Bundle?) {
             if (ended) return
             val t = text(b)
+            failures = 0
             l.onPartial("")
             if (t.isNotEmpty()) l.onCommit(t, false)
             if (active) listen() else end(keepText = true)
@@ -108,8 +115,15 @@ object GoogleSpeech {
             if (ended) return
             Log.i(TAG, "error $error")
             val quiet = error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
-            if (active && (quiet || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY)) {
-                main.postDelayed({ if (active && !ended) listen() }, if (quiet) 50 else 400)
+            // Errors that end for good; anything else (server disconnected 11, busy, client, network...) is retried.
+            val fatal = error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || error == 12 || error == 13
+            if (active && quiet) {
+                main.postDelayed({ if (active && !ended) listen() }, 50)
+                return
+            }
+            if (active && !fatal && ++failures <= 3) {
+                Log.i(TAG, "retry $failures after error $error")
+                main.postDelayed({ if (active && !ended) listen() }, 300L * failures)
                 return
             }
             if (!quiet && !finishing) {
@@ -118,6 +132,8 @@ object GoogleSpeech {
                         "Google: internet nahi hai (offline ke liye Google ka Hindi offline pack download karo, ya TinyASR engine chuno)"
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Google: mic permission nahi hai"
                     SpeechRecognizer.ERROR_AUDIO -> "Google: mic error"
+                    11 -> "Google server se connection toot gaya — dobara mic dabao (ya TinyASR offline engine chuno)"
+                    12, 13 -> "Google: ye language phone mein available nahi hai (Google app → Settings → Voice → Offline speech mein Hindi download karo)"
                     else -> "Google speech error $error"
                 }
                 l.onError(msg)
