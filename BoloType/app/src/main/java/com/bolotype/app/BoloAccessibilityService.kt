@@ -23,12 +23,56 @@ class BoloAccessibilityService : AccessibilityService() {
     private var anchor = -1
     private var liveLen = 0
     private var liveText = ""
+    /** The app being typed into; when another app comes to the front, typing stops. */
+    private var targetPkg: String? = null
+    /** Called (main thread) when the app being typed into leaves the screen. */
+    var onTargetLeft: (() -> Unit)? = null
 
     override fun onServiceConnected() {
         instance = this
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val t = targetPkg ?: return
+        val type = event?.eventType ?: return
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && type != AccessibilityEvent.TYPE_WINDOWS_CHANGED) return
+        handler.post { checkTarget(t) }
+    }
+
+    /** Packages whose windows come on top without the user leaving the app (system bars, keyboards, us). */
+    private fun ignored(pkg: String): Boolean {
+        if (pkg == packageName || pkg == "com.android.systemui" || pkg == "android") return true
+        val ime = android.provider.Settings.Secure.getString(contentResolver, android.provider.Settings.Secure.DEFAULT_INPUT_METHOD)
+        return ime != null && ime.substringBefore('/') == pkg
+    }
+
+    /** The package of the app window in front, or null if unknown. */
+    private fun frontApp(): String? {
+        val wins = runCatching { windows }.getOrNull()
+        if (!wins.isNullOrEmpty()) {
+            for (w in wins) {
+                if (w.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                if (!w.isActive && !w.isFocused) continue
+                val p = w.root?.packageName?.toString() ?: continue
+                if (!ignored(p)) return p
+            }
+        }
+        return rootInActiveWindow?.packageName?.toString()?.takeIf { !ignored(it) }
+    }
+
+    private fun checkTarget(t: String) {
+        if (targetPkg != t) return
+        val front = frontApp() ?: return
+        if (front != t) leave()
+    }
+
+    /** The app went away: keep what is written, write nothing more. */
+    private fun leave() {
+        targetPkg = null
+        anchor = -1; liveLen = 0; liveText = ""
+        onTargetLeft?.invoke()
+    }
+
 
     override fun onInterrupt() {}
 
@@ -42,6 +86,12 @@ class BoloAccessibilityService : AccessibilityService() {
         anchor = -1
         liveLen = 0
         liveText = ""
+        targetPkg = null
+    }
+
+    /** Ends a dictation. */
+    fun end() {
+        targetPkg = null
     }
 
     private fun focused(): AccessibilityNodeInfo? {
@@ -76,6 +126,17 @@ class BoloAccessibilityService : AccessibilityService() {
     fun live(text: String, final: Boolean, joinFirst: Boolean): Boolean {
         if (!final && text == liveText && anchor >= 0) return true
         val node = focused() ?: return false
+        val pkg = node.packageName?.toString()
+        val t = targetPkg
+        if (t == null) {
+            if (anchor >= 0) return false // this dictation's app already left
+            // First words: the field must belong to the app in front.
+            val front = frontApp()
+            if (pkg == null || (front != null && front != pkg)) return false
+            targetPkg = pkg
+        } else if (pkg != t || frontApp().let { it != null && it != t }) {
+            leave(); return false
+        }
         val old = realText(node)
         if (anchor < 0 || anchor > old.length) {
             var s = node.textSelectionStart

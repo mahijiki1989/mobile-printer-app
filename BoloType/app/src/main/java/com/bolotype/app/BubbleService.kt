@@ -278,6 +278,13 @@ class BubbleService : Service() {
             if (listening) {
                 said.setLength(0)
                 acc()?.begin()
+                acc()?.onTargetLeft = {
+                    // The app was minimized or switched: pause. What is written stays; nothing more is typed.
+                    if (AsrEngine.isBusy(this)) {
+                        AsrEngine.cancel(this)
+                        toast("Pause: app band hua — wapas aakar bubble dabao")
+                    }
+                }
                 inField = acc()?.hasField() == true
                 if (inField) {
                     preview?.visibility = View.GONE
@@ -335,6 +342,7 @@ class BubbleService : Service() {
 
         override fun onEnd() {
             updateBadge()
+            acc()?.end()
             if (unsent.isNotEmpty()) {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("BoloType", unsent.toString()))
