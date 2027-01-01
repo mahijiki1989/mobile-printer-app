@@ -27,6 +27,12 @@ class BoloKeyboardService : InputMethodService() {
     private var mic: ImageButton? = null
     private var status: TextView? = null
     private var langChip: TextView? = null
+    private var keys: View? = null
+    private var recPanel: View? = null
+    private var wave: WaveView? = null
+    /** Characters this dictation has typed, so that ✕ can take them back. */
+    private var dictChars = 0
+    private var cancelAsked = false
     private val main = Handler(Looper.getMainLooper())
 
     /** The field of the running dictation, and the text before the cursor when its partial started. */
@@ -43,7 +49,22 @@ class BoloKeyboardService : InputMethodService() {
         mic = v.findViewById(R.id.mic)
         status = v.findViewById(R.id.status)
         langChip = v.findViewById(R.id.lang)
+        keys = v.findViewById(R.id.keys)
+        recPanel = v.findViewById(R.id.recPanel)
+        wave = v.findViewById(R.id.wave)
         showLang()
+        v.findViewById<View>(R.id.recStop).setOnClickListener { it.haptic(); AsrEngine.stop(listener) }
+        v.findViewById<View>(R.id.recCancel).setOnClickListener {
+            it.haptic()
+            cancelAsked = true
+            afterDictation.clear()
+            AsrEngine.cancel(listener)
+        }
+        v.findViewById<View>(R.id.recSend).setOnClickListener {
+            it.haptic()
+            afterDictation.add { ic -> send(ic) }
+            AsrEngine.stop(listener)
+        }
 
         mic?.setOnClickListener { it.haptic(); toggle() }
         langChip?.setOnClickListener {
@@ -120,6 +141,8 @@ class BoloKeyboardService : InputMethodService() {
         ic.finishComposingText()
         dictIc = ic
         prefix = null
+        dictChars = 0
+        cancelAsked = false
         AsrEngine.start(this, Prefs.langMode(this), listener)
     }
 
@@ -135,8 +158,15 @@ class BoloKeyboardService : InputMethodService() {
         action(ic)
     }
 
+    private fun showRecording(on: Boolean) {
+        recPanel?.visibility = if (on) View.VISIBLE else View.GONE
+        keys?.visibility = if (on) View.INVISIBLE else View.VISIBLE
+        if (!on) wave?.reset()
+    }
+
     private val listener = object : DictationListener {
         override fun onListening(listening: Boolean) {
+            showRecording(listening)
             mic?.setBackgroundResource(if (listening) R.drawable.mic_rec_bg else R.drawable.mic_bg)
             mic?.setImageResource(if (listening) R.drawable.ic_stop else R.drawable.ic_mic)
             if (listening || status?.text?.startsWith("⚠") != true) {
@@ -160,8 +190,7 @@ class BoloKeyboardService : InputMethodService() {
         }
 
         override fun onLevel(level: Float) {
-            val s = 1f + min(0.18f, level * 3f)
-            mic?.animate()?.scaleX(s)?.scaleY(s)?.setDuration(90)?.start()
+            wave?.push(level)
         }
 
         override fun onPartial(text: String) {
@@ -180,7 +209,9 @@ class BoloKeyboardService : InputMethodService() {
             val ic = dictIc ?: return
             // commitText replaces the composing (partial) text, if any.
             val before = prefix ?: ic.getTextBeforeCursor(1, 0)
-            ic.commitText(TextUtil.spaced(before, text, joinFirst), 1)
+            val t = TextUtil.spaced(before, text, joinFirst)
+            ic.commitText(t, 1)
+            dictChars += t.length
             prefix = null
         }
 
@@ -192,6 +223,16 @@ class BoloKeyboardService : InputMethodService() {
 
         override fun onEnd() {
             val ic = dictIc
+            showRecording(false)
+            if (cancelAsked && ic != null) {
+                // ✕: take back everything this dictation typed.
+                ic.beginBatchEdit()
+                ic.setComposingText("", 1)
+                if (dictChars > 0) ic.deleteSurroundingText(dictChars, 0)
+                ic.endBatchEdit()
+                dictChars = 0
+            }
+            cancelAsked = false
             ic?.finishComposingText()
             dictIc = null
             prefix = null
@@ -214,6 +255,16 @@ class BoloKeyboardService : InputMethodService() {
         else {
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
+        }
+    }
+
+    /** ↑: after the last words, run the field's action (send / search / go), else a new line. */
+    private fun send(ic: InputConnection) {
+        val action = (currentInputEditorInfo?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
+        if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
+            ic.performEditorAction(action)
+        } else {
+            ic.performEditorAction(EditorInfo.IME_ACTION_SEND)
         }
     }
 
