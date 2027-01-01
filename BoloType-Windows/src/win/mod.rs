@@ -468,11 +468,17 @@ impl App {
     }
 
     fn start(&mut self) {
+        self.start_into(null_mut());
+    }
+
+    /// Starts a dictation into `want` (a window the focus is being given back to), or into the window in front.
+    fn start_into(&mut self, want: HWND) {
         if let Some(e) = &self.load_failed {
             self.notify("BoloType", &format!("Model load nahi hua: {e}"));
             return;
         }
-        let raw = keys::raw_front();
+        let front = keys::raw_front();
+        let raw = if !want.is_null() && unsafe { IsWindow(want) } != 0 && keys::root(front) != keys::root(want) { want } else { front };
         let t = keys::root(raw);
         if !keys::can_type_into(t) {
             self.notify("Pehle jahan likhna hai wahan click karo", "Notepad, Word, browser... jahan cursor ho wahan click karke phir bubble dabao.");
@@ -486,7 +492,8 @@ impl App {
         let id = self.id;
         self.target = t;
         self.target_raw = raw;
-        self.target_focus = keys::focus_now();
+        // The focus is known once the app is in front (at once, unless it is still being given back).
+        self.target_focus = if raw == front { keys::focus_now() } else { null_mut() };
         self.ended = false;
         self.typed.clear();
         self.want.clear();
@@ -556,7 +563,7 @@ impl App {
 
     /// Whether the field being typed into is still in front: Some(true) yes, Some(false) it went away, None not
     /// known right now (switching windows, the menu or the taskbar is open).
-    fn target_here(&self) -> Option<bool> {
+    fn target_here(&mut self) -> Option<bool> {
         if self.in_menu {
             return None;
         }
@@ -569,7 +576,13 @@ impl App {
         }
         if raw == self.target_raw {
             let f = keys::focus_now();
-            return if f.is_null() || self.target_focus.is_null() { None } else { Some(f == self.target_focus) };
+            if f.is_null() {
+                return None;
+            }
+            if self.target_focus.is_null() {
+                self.target_focus = f;
+            }
+            return Some(f == self.target_focus);
         }
         let r = keys::root(raw);
         if keys::is_shell(raw) || r == self.main || r == self.bubble {
@@ -804,7 +817,8 @@ fn popup_menu() {
     with(|a| a.in_menu = false);
     match cmd {
         1 => {
-            with(|a| a.toggle());
+            // Start into the app the menu was opened over: giving it the focus back may take a moment.
+            with(|a| if a.st == St::Idle { a.start_into(prev) } else { a.toggle() });
         }
         10 => {
             with(|a| a.set_mode(Mode::Hindi));
@@ -934,11 +948,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 0;
         }
         WM_LBUTTONUP if is_bubble => {
+            // Take the drag first: ReleaseCapture sends WM_CAPTURECHANGED, which clears it.
+            let drag = with(|a| a.drag.take()).flatten();
             ReleaseCapture();
             let mut r: RECT = std::mem::zeroed();
             GetWindowRect(h, &mut r);
             with(|a| {
-                let Some(d) = a.drag.take() else { return };
+                let Some(d) = drag else { return };
                 if d.moved {
                     // Keep it on the screen it was dropped on.
                     let n = a.n() as i32;
