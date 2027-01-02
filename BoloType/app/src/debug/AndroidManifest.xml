@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Debug builds only: lets tests feed a WAV file instead of the microphone. -->
+        <receiver android:name=".DebugFeedReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="com.bolotype.app.DEBUG_WAV" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
