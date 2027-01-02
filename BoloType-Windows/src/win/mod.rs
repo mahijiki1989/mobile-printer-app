@@ -593,6 +593,7 @@ impl App {
         // The focus is known once the app is in front (at once, unless it is still being given back).
         self.target_focus = if raw == front { keys::focus_now() } else { null_mut() };
         self.ended = false;
+        self.since = Instant::now();
         self.typed.clear();
         self.want.clear();
         self.lead = None;
@@ -921,10 +922,10 @@ impl App {
                 self.flush();
             }
         }
-        if self.st != St::Idle {
-            if self.ended && self.typed == self.want {
-                self.done();
-            } else if self.since.elapsed().as_secs() >= 20 {
+        if self.st != St::Idle && self.ended && self.typed == self.want {
+            self.done();
+        } else if self.st == St::Finishing {
+            if self.since.elapsed().as_secs() >= 20 {
                 let _ = self.tx.send(Cmd::Cancel { id: self.id });
                 self.done();
             }
@@ -1556,7 +1557,7 @@ fn key_dialog(p: Provider) {
         RegisterClassExW(&wc); // fails harmlessly the second time
         let dpi = GetDpiForWindow(main).max(96) as i32;
         let s = |v: i32| v * dpi / 96;
-        let (ww, wh) = (s(520), s(330));
+        let (ww, wh) = (s(520), s(360));
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let dlg = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
@@ -1582,15 +1583,15 @@ fn key_dialog(p: Provider) {
             SendMessageW(c, WM_SETFONT, font as usize, 1);
             c
         };
-        ctl(0, "STATIC", key_help(p), 0, 16, 10, 488, 168, 0);
-        let edit = ctl(WS_EX_CLIENTEDGE, "EDIT", &old, WS_TABSTOP | ES_AUTOHSCROLL as u32, 16, 186, 488, 28, ID_EDIT);
-        ctl(0, "BUTTON", "Paste karo", WS_TABSTOP, 16, 226, 110, 32, ID_PASTE);
-        ctl(0, "BUTTON", "Key kaise le?", WS_TABSTOP, 134, 226, 120, 32, ID_HOW);
+        ctl(0, "STATIC", key_help(p), 0, 16, 10, 488, 190, 0);
+        let edit = ctl(WS_EX_CLIENTEDGE, "EDIT", &old, WS_TABSTOP | ES_AUTOHSCROLL as u32, 16, 206, 488, 28, ID_EDIT);
+        ctl(0, "BUTTON", "Paste karo", WS_TABSTOP, 16, 246, 110, 32, ID_PASTE);
+        ctl(0, "BUTTON", "Key kaise le?", WS_TABSTOP, 134, 246, 120, 32, ID_HOW);
         if !old.is_empty() {
-            ctl(0, "BUTTON", "Key hatao", WS_TABSTOP, 262, 226, 100, 32, ID_DEL);
+            ctl(0, "BUTTON", "Key hatao", WS_TABSTOP, 262, 246, 100, 32, ID_DEL);
         }
-        ctl(0, "BUTTON", "Save", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 404, 226, 100, 32, ID_SAVE);
-        ctl(0, "BUTTON", "Cancel", WS_TABSTOP, 404, 264, 100, 28, ID_CANCEL);
+        ctl(0, "BUTTON", "Save", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 404, 246, 100, 32, ID_SAVE);
+        ctl(0, "BUTTON", "Cancel", WS_TABSTOP, 404, 284, 100, 28, ID_CANCEL);
         KEY_BOX.with(|k| *k.borrow_mut() = (p, edit, None));
         SetForegroundWindow(dlg);
         SetFocus(edit);
@@ -1615,6 +1616,9 @@ fn key_dialog(p: Provider) {
             match p {
                 Provider::Groq => a.s.groq_key = key,
                 Provider::Gemini => a.s.gemini_key = key,
+            }
+            if gone && a.s.provider == p {
+                a.s.engine = EngineMode::Offline;
             }
             if !gone {
                 a.s.provider = p;

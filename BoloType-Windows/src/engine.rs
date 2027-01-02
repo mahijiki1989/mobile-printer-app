@@ -225,6 +225,20 @@ fn is_stop(clause: &str) -> bool {
     !n.is_empty() && STOP_WORDS.contains(&n.as_str())
 }
 
+/// The sentence before a stop command ends with a full stop.
+fn end_sentence(mut t: String) -> String {
+    let t2 = t.trim_end();
+    t.truncate(t2.len());
+    match t.chars().last() {
+        None => t,
+        Some(c) if ['.', '!', '?', '।'].contains(&c) => t,
+        Some(c) => {
+            t.push(if ('\u{0900}'..='\u{097F}').contains(&c) { '।' } else { '.' });
+            t
+        }
+    }
+}
+
 /// If the last clause of `text` is a stop command, the text before it.
 fn strip_stop(text: &str) -> Option<String> {
     let t = text.trim_end_matches(|c: char| c.is_whitespace() || CLAUSE_END.contains(&c));
@@ -238,7 +252,7 @@ fn strip_stop(text: &str) -> Option<String> {
     if !is_stop(clause) {
         return None;
     }
-    Some(before.trim_end_matches(|c: char| c.is_whitespace() || c == ',' || c == ';').to_string())
+    Some(end_sentence(before.trim_end_matches(|c: char| c.is_whitespace() || c == ',' || c == ';').to_string()))
 }
 
 /// The sentence ends with a stop command said after a short pause (or one that can only be a command, like "stop"
@@ -267,7 +281,7 @@ fn paused_stop(w: &[Word], text: &str) -> Option<String> {
                 }
             }
             let t = words[..keep].join(" ");
-            return Some(t.trim_end_matches([',', ';', ' ']).to_string());
+            return Some(end_sentence(t.trim_end_matches([',', ';', ' ']).to_string()));
         }
     }
     None
@@ -804,9 +818,9 @@ mod stop_tests {
         assert_eq!(strip_stop("रुक जाओ").as_deref(), Some(""));
         assert_eq!(strip_stop("रुक जाओ ।").as_deref(), Some(""));
         assert_eq!(strip_stop("Stop.").as_deref(), Some(""));
-        assert_eq!(strip_stop("कल सुबह मिलते हैं, स्टॉप").as_deref(), Some("कल सुबह मिलते हैं"));
+        assert_eq!(strip_stop("कल सुबह मिलते हैं, स्टॉप").as_deref(), Some("कल सुबह मिलते हैं।"));
         assert_eq!(strip_stop("मैं घर जा रहा हूँ। रुको।").as_deref(), Some("मैं घर जा रहा हूँ।"));
-        assert_eq!(strip_stop("हाँ,रुको").as_deref(), Some("हाँ"));
+        assert_eq!(strip_stop("हाँ,रुको").as_deref(), Some("हाँ।"));
         assert_eq!(strip_stop("I will wait at the bus stop."), None);
         assert_eq!(strip_stop("खिड़की बंद करो।"), None);
         assert_eq!(strip_stop("please don't stop"), None);
