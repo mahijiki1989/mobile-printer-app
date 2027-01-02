@@ -7,6 +7,7 @@ mod draw;
 mod keys;
 
 use crate::engine::{self, Cmd, Mode, Out};
+use crate::online::{Online, Provider};
 use crate::typer;
 use draw::{Face, Look, Mask};
 use std::cell::RefCell;
@@ -39,16 +40,35 @@ const HELP: &str = "BoloType \u{2014} bolo aur likho (bina internet)\n\n\
 \u{2022} App minimize karoge ya doosra app khologe, toh likhna apne aap ruk jaayega. Jo likha hai woh rahega.\n\
 \u{2022} Wapas likhna ho: app kholo, jahan likhna hai wahan click karo, bubble dabao.\n\
 \u{2022} Bubble ko kheench ke kahin bhi rakh sakte ho. Right-click: bhasha (Hindi / English / Auto) aur baaki options.\n\
+\u{2022} Bolte-bolte band karna ho toh bolo: \"रुक जाओ\" ya \"stop\" (thoda ruk ke). Ye shabd likhe nahi jaate.\n\
+\u{2022} Word mein Kruti Dev 010 font hai? Right-click > Hindi font > Kruti Dev 010 chuno. Mangal/Kokila ke liye Unicode.\n\
+\u{2022} Engine: Offline (bina internet), Online (Groq ya Gemini, free key se), ya Dono.\n\
 \u{2022} Admin wale apps (jaise Task Manager) mein Windows typing nahi karne deta.\n\
 \u{2022} Mic se awaaz na aaye: Settings > Privacy > Microphone mein \"desktop apps\" ko allow karo.";
 
-const ONLINE_HELP: &str = "Online engine: Whisper Large-v3 (Groq par, free)\n\n\
-1. OK dabao: browser mein console.groq.com/keys khulega.\n\
-2. Google ya email se free account banao.\n\
-3. \"Create API Key\" dabao, key copy karo (Ctrl+C).\n\
-4. BoloType bubble pe right-click > \"Online key daalo\" dabao.\n\n\
-Phir jab internet hoga, aap ke har bole hue sentence ko Whisper aur achha likhega (offline wala turant likhta hai, Whisper ~1 second mein use sudhaar deta hai). Internet nahi hoga toh offline engine hi likhega.\n\n\
-Aapki awaaz sirf tab Groq ko jaati hai jab online engine ON ho.";
+fn key_help(p: Provider) -> &'static str {
+    match p {
+        Provider::Groq => "Groq (Whisper Large-v3) ki free key:\n\n\
+1. \"Key kaise le?\" dabao: browser mein console.groq.com/keys khulega.\n\
+2. Google ya email se free account banao (Sign up / Log in).\n\
+3. \"Create API Key\" dabao, koi bhi naam do, key copy karo (Copy button ya Ctrl+C).\n\
+4. Yahan box mein Ctrl+V karo (ya \"Paste karo\" dabao), phir Save.\n\n\
+Key \"gsk_\" se shuru hoti hai. Free limit poori ho jaaye toh kuch der baad phir chalti hai.",
+        Provider::Gemini => "Google Gemini ki free key:\n\n\
+1. \"Key kaise le?\" dabao: browser mein aistudio.google.com/apikey khulega.\n\
+2. Google account se login karo.\n\
+3. \"Create API key\" dabao, key copy karo.\n\
+4. Yahan box mein Ctrl+V karo (ya \"Paste karo\" dabao), phir Save.\n\n\
+Key \"AIza\" se shuru hoti hai. Free limit har din milti hai.",
+    }
+}
+
+fn key_url(p: Provider) -> &'static str {
+    match p {
+        Provider::Groq => "https://console.groq.com/keys",
+        Provider::Gemini => "https://aistudio.google.com/apikey",
+    }
+}
 
 /// The text on the clipboard.
 fn clipboard_text() -> Option<String> {
@@ -124,9 +144,31 @@ struct Settings {
     pos: Option<(i32, i32)>,
     hidden: bool,
     welcomed: bool,
-    /// The online engine (Groq Whisper): the user's key, and whether to use it.
-    online_key: String,
-    use_online: bool,
+    engine: EngineMode,
+    provider: Provider,
+    groq_key: String,
+    gemini_key: String,
+    /// Hindi written in the Kruti Dev 010 font encoding instead of Unicode.
+    kruti: bool,
+    typing: TypeMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EngineMode {
+    /// TinyASR only, no internet.
+    Offline,
+    /// The online engine only (the offline words if it fails).
+    Online,
+    /// Offline words at once, corrected by the online engine.
+    Both,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TypeMode {
+    /// Paste, except in Word (keys there).
+    Auto,
+    Paste,
+    Keys,
 }
 
 impl Settings {
@@ -135,20 +177,57 @@ impl Settings {
     }
 
     fn load() -> Settings {
-        let mut s = Settings { mode: Mode::Hindi, last_auto: "hi", pos: None, hidden: false, welcomed: false, online_key: String::new(), use_online: false };
+        let mut s = Settings {
+            mode: Mode::Auto,
+            last_auto: "hi",
+            pos: None,
+            hidden: false,
+            welcomed: false,
+            engine: EngineMode::Offline,
+            provider: Provider::Groq,
+            groq_key: String::new(),
+            gemini_key: String::new(),
+            kruti: false,
+            typing: TypeMode::Auto,
+        };
         let text = std::fs::read_to_string(Self::path()).unwrap_or_default();
         let (mut x, mut y) = (None, None);
+        // Settings from before this version (no "engine=" line): Auto language, which writes Hindi and English each
+        // in its own script, becomes the choice.
+        let old = !text.is_empty() && !text.lines().any(|l| l.trim_start().starts_with("engine="));
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k.trim() {
-                "mode" => s.mode = Mode::from_key(v.trim()),
+                "mode" => s.mode = if old { Mode::Auto } else { Mode::from_key(v.trim()) },
                 "last_auto" => s.last_auto = if v.trim() == "en" { "en" } else { "hi" },
                 "x" => x = v.trim().parse().ok(),
                 "y" => y = v.trim().parse().ok(),
                 "hidden" => s.hidden = v.trim() == "1",
                 "welcomed" => s.welcomed = v.trim() == "1",
-                "online_key" => s.online_key = v.trim().to_string(),
-                "use_online" => s.use_online = v.trim() == "1",
+                // Older versions: one Groq key and an on/off switch.
+                "online_key" | "groq_key" => s.groq_key = v.trim().to_string(),
+                "use_online" => {
+                    if v.trim() == "1" {
+                        s.engine = EngineMode::Both
+                    }
+                }
+                "gemini_key" => s.gemini_key = v.trim().to_string(),
+                "engine" => {
+                    s.engine = match v.trim() {
+                        "online" => EngineMode::Online,
+                        "both" => EngineMode::Both,
+                        _ => EngineMode::Offline,
+                    }
+                }
+                "provider" => s.provider = if v.trim() == "gemini" { Provider::Gemini } else { Provider::Groq },
+                "font" => s.kruti = v.trim() == "krutidev",
+                "typing" => {
+                    s.typing = match v.trim() {
+                        "paste" => TypeMode::Paste,
+                        "keys" => TypeMode::Keys,
+                        _ => TypeMode::Auto,
+                    }
+                }
                 _ => {}
             }
         }
@@ -160,13 +239,25 @@ impl Settings {
 
     fn save(&self) {
         let mut t = format!(
-            "mode={}\nlast_auto={}\nhidden={}\nwelcomed={}\nuse_online={}\nonline_key={}\n",
+            "mode={}\nlast_auto={}\nhidden={}\nwelcomed={}\nengine={}\nprovider={}\ngroq_key={}\ngemini_key={}\nfont={}\ntyping={}\n",
             self.mode.key(),
             self.last_auto,
             self.hidden as u8,
             self.welcomed as u8,
-            self.use_online as u8,
-            self.online_key
+            match self.engine {
+                EngineMode::Offline => "offline",
+                EngineMode::Online => "online",
+                EngineMode::Both => "both",
+            },
+            if self.provider == Provider::Gemini { "gemini" } else { "groq" },
+            self.groq_key,
+            self.gemini_key,
+            if self.kruti { "krutidev" } else { "unicode" },
+            match self.typing {
+                TypeMode::Auto => "auto",
+                TypeMode::Paste => "paste",
+                TypeMode::Keys => "keys",
+            },
         );
         if let Some((x, y)) = self.pos {
             t += &format!("x={x}\ny={y}\n");
@@ -216,6 +307,13 @@ struct App {
     /// The last app in front that can be typed into (for starting from the menu or the tray).
     last_app: HWND,
     in_menu: bool,
+    /// This dictation types by pasting (Ctrl+V) instead of keys.
+    use_paste: bool,
+    /// The user's clipboard while we paste through it, and when to put it back.
+    clip_saved: Option<keys::clip::Saved>,
+    clip_back_at: Option<Instant>,
+    /// A paste the app has not yet taken the text of: when, and what had been typed before it.
+    paste_wait: Option<(Instant, String)>,
     /// The engine said the dictation is over; the last words may still wait to be typed.
     ended: bool,
     /// What this dictation typed, and what it should show.
@@ -512,8 +610,24 @@ impl App {
             }
         }
         log(&format!("start {id} into {}", keys::class_name(t)));
-        let online = (self.s.use_online && !self.s.online_key.is_empty()).then(|| crate::online::Online::groq(&self.s.online_key));
-        let _ = self.tx.send(Cmd::Start { id, mode: self.s.mode, fallback: self.s.last_auto, online });
+        let online = match (self.s.engine, self.s.provider) {
+            (EngineMode::Offline, _) => None,
+            (_, Provider::Groq) if !self.s.groq_key.is_empty() => Some(Online::groq(&self.s.groq_key)),
+            (_, Provider::Gemini) if !self.s.gemini_key.is_empty() => Some(Online::gemini(&self.s.gemini_key)),
+            _ => {
+                self.notify("Online key nahi hai \u{2014} offline se likh raha hoon", "Right-click > Engine > key daalo.");
+                None
+            }
+        };
+        let offline_text = self.s.engine != EngineMode::Online;
+        self.use_paste = match self.s.typing {
+            TypeMode::Paste => true,
+            TypeMode::Keys => false,
+            // Word takes typed Unicode well and shows a paste button after each paste.
+            // Spreadsheets: a paste into a cell not being edited replaces it.
+            TypeMode::Auto => !matches!(keys::class_name(t).as_str(), "OpusApp" | "XLMAIN" | "rctrl_renwnd32" | "SALFRAME" | "PPTFrameClass" | "screenClass"),
+        };
+        let _ = self.tx.send(Cmd::Start { id, mode: self.s.mode, fallback: self.s.last_auto, online, offline_text });
         self.lang_now = match self.s.mode {
             Mode::Hindi => "hi",
             Mode::English => "en",
@@ -545,6 +659,9 @@ impl App {
             None => None,
         };
         self.last_field = field;
+        if self.clip_saved.is_some() {
+            self.clip_back_at = Some(Instant::now());
+        }
         self.level = 0.0;
         self.redraw();
     }
@@ -606,18 +723,81 @@ impl App {
         if keys::modifiers_down() {
             return; // the tick tries again
         }
+        // The app must take the pasted text before the clipboard changes again.
+        if !self.paste_settled() {
+            return; // the tick tries again
+        }
         let (erase, ins) = typer::diff(&self.typed, &self.want);
-        if keys::send(erase, &ins) {
+        if !self.use_paste || ins.is_empty() {
+            if keys::send(erase, &ins) {
+                self.typed = self.want.clone();
+            } else {
+                self.pause("Is app mein Windows typing nahi karne de raha (shayad ye admin app hai).");
+            }
+            return;
+        }
+        // The user copied something during the dictation: that is what to put back at the end.
+        if self.clip_saved.is_some() && keys::clip::changed_by_user() {
+            self.clip_saved = None;
+        }
+        if self.clip_saved.is_none() {
+            match keys::clip::save(self.main) {
+                Some(c) => self.clip_saved = Some(c),
+                None => {
+                    // The clipboard is held by another program: type this piece instead.
+                    if keys::send(erase, &ins) {
+                        self.typed = self.want.clone();
+                    }
+                    return;
+                }
+            }
+        }
+        self.clip_back_at = None;
+        if !keys::clip::set_text(self.main, &ins) {
+            // The clipboard is busy: type this piece instead.
+            if keys::send(erase, &ins) {
+                self.typed = self.want.clone();
+            }
+            return;
+        }
+        let before = self.typed.clone();
+        if keys::send(erase, "") && keys::send_paste() {
             self.typed = self.want.clone();
+            self.paste_wait = Some((Instant::now(), before));
         } else {
             self.pause("Is app mein Windows typing nahi karne de raha (shayad ye admin app hai).");
         }
+    }
+
+    /// No paste is waiting for the app to take its text. A paste not taken in 1.5 s did not happen: that app gets
+    /// keys instead.
+    fn paste_settled(&mut self) -> bool {
+        let Some((at, before)) = &self.paste_wait else { return true };
+        if keys::clip::taken() {
+            self.paste_wait = None;
+            return true;
+        }
+        if at.elapsed().as_millis() < 1500 {
+            return false;
+        }
+        log("paste not taken: typing keys");
+        if self.st != St::Idle {
+            self.typed = before.clone();
+            self.use_paste = false;
+        }
+        self.paste_wait = None;
+        true
     }
 
     fn on_text(&mut self, text: String) {
         if self.st == St::Idle {
             return;
         }
+        let text = if self.s.kruti && text.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c)) {
+            crate::krutidev::to_krutidev(&text)
+        } else {
+            text
+        };
         if self.lead.is_none() && !text.is_empty() {
             let same = self.last_field == (self.target, self.target_focus);
             self.lead = Some(typer::lead_space(if same { self.last_char } else { None }, &text));
@@ -686,7 +866,21 @@ impl App {
                 self.notify("Mic se awaaz nahi aa rahi", "Settings > Privacy > Microphone mein \"Let desktop apps access your microphone\" ON karo, ya sahi mic chuno.");
             }
             Out::IdleOff { id } if id == self.id => {
+                if self.st == St::Recording {
+                    self.mic = None;
+                    self.st = St::Finishing;
+                    self.since = Instant::now();
+                }
                 self.notify("Mic band", "5 minute kuch nahi bola, isliye mic band kar diya. Phir bolna ho toh bubble dabao.");
+            }
+            Out::VoiceStop { id } if id == self.id => {
+                if self.st == St::Recording {
+                    log("voice stop");
+                    self.mic = None;
+                    self.st = St::Finishing;
+                    self.since = Instant::now();
+                    self.redraw();
+                }
             }
             Out::Ended { id } if id == self.id => {
                 if self.st != St::Idle {
@@ -727,7 +921,7 @@ impl App {
                 self.flush();
             }
         }
-        if self.st == St::Finishing {
+        if self.st != St::Idle {
             if self.ended && self.typed == self.want {
                 self.done();
             } else if self.since.elapsed().as_secs() >= 20 {
@@ -735,8 +929,14 @@ impl App {
                 self.done();
             }
         }
+        if self.st == St::Idle {
+            self.paste_settled();
+        }
+        if self.paste_wait.is_none() && self.clip_back_at.is_some_and(|t| t.elapsed().as_millis() >= 500) {
+            self.restore_clipboard();
+        }
         self.redraw();
-        let busy = self.st != St::Idle || (!self.loaded && self.load_failed.is_none());
+        let busy = self.st != St::Idle || (!self.loaded && self.load_failed.is_none()) || self.clip_back_at.is_some();
         if !busy {
             self.set_timer(false);
         }
@@ -764,30 +964,105 @@ impl App {
 
     fn menu(&self) -> HMENU {
         unsafe {
-            let m = CreatePopupMenu();
-            let item = |flags: u32, id: usize, text: &str| {
+            let chk = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
+            let add = |m: HMENU, flags: u32, id: usize, text: &str| {
                 AppendMenuW(m, flags, id, w(text).as_ptr());
             };
+            let sub = |m: HMENU, items: &[(u32, usize, &str)], title: &str| {
+                let p = CreatePopupMenu();
+                for &(f, id, t) in items {
+                    add(p, f, id, t);
+                }
+                AppendMenuW(m, MF_POPUP, p as usize, w(title).as_ptr());
+            };
+            let m = CreatePopupMenu();
             let rec = self.st != St::Idle;
-            item(MF_STRING, 1, if rec { "Bolna band karo\tCtrl+Alt+Space" } else { "Bolna shuru karo\tCtrl+Alt+Space" });
-            item(MF_SEPARATOR, 0, "");
-            let chk = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
-            item(MF_STRING | chk(self.s.mode == Mode::Hindi), 10, "हिंदी (Hindi)");
-            item(MF_STRING | chk(self.s.mode == Mode::English), 11, "English");
-            item(MF_STRING | chk(self.s.mode == Mode::Auto), 12, "Auto (हिंदी / English)");
-            item(MF_SEPARATOR, 0, "");
-            let has_key = !self.s.online_key.is_empty();
-            item(MF_STRING | chk(self.s.use_online && has_key), 30, "Online engine (Whisper) \u{2014} internet ho toh behtar likhe");
-            item(MF_STRING, 31, if has_key { "Online key badlo (copy karke yahan dabao)" } else { "Online key daalo (copy karke yahan dabao)" });
-            item(MF_STRING, 32, "Free online key kaise le?");
-            item(MF_SEPARATOR, 0, "");
-            item(MF_STRING, 20, if self.s.hidden { "Bubble dikhao" } else { "Bubble chhupao" });
-            item(MF_STRING | chk(startup_on()), 21, "Windows ke saath chalu karo");
-            item(MF_STRING, 22, "Mic settings kholo");
-            item(MF_STRING, 23, "Kaise use karein?");
-            item(MF_SEPARATOR, 0, "");
-            item(MF_STRING, 99, "BoloType band karo");
+            add(m, MF_STRING, 1, if rec { "Bolna band karo\tCtrl+Alt+Space" } else { "Bolna shuru karo\tCtrl+Alt+Space" });
+            add(m, MF_SEPARATOR, 0, "");
+            let lang = match self.s.mode {
+                Mode::Hindi => "हिंदी",
+                Mode::English => "English",
+                Mode::Auto => "Auto",
+            };
+            sub(
+                m,
+                &[
+                    (MF_STRING | chk(self.s.mode == Mode::Hindi), 10, "हिंदी (Hindi)"),
+                    (MF_STRING | chk(self.s.mode == Mode::English), 11, "English"),
+                    (MF_STRING | chk(self.s.mode == Mode::Auto), 12, "Auto (हिंदी / English)"),
+                ],
+                &format!("Bhasha: {lang}"),
+            );
+            let prov = if self.s.provider == Provider::Gemini { "Gemini" } else { "Groq" };
+            let eng = match self.s.engine {
+                EngineMode::Offline => "Offline".to_string(),
+                EngineMode::Online => format!("Online ({prov})"),
+                EngineMode::Both => format!("Dono (Offline + {prov})"),
+            };
+            let gk = if self.s.groq_key.is_empty() { "Groq key daalo..." } else { "Groq key badlo... (key hai \u{2713})" };
+            let mk = if self.s.gemini_key.is_empty() { "Gemini key daalo..." } else { "Gemini key badlo... (key hai \u{2713})" };
+            sub(
+                m,
+                &[
+                    (MF_STRING | chk(self.s.engine == EngineMode::Offline), 40, "Offline (Telegram TinyASR) \u{2014} bina internet"),
+                    (MF_STRING | chk(self.s.engine == EngineMode::Online), 41, "Online \u{2014} sirf internet wala engine"),
+                    (MF_STRING | chk(self.s.engine == EngineMode::Both), 42, "Dono \u{2014} offline turant, online sudhaar"),
+                    (MF_SEPARATOR, 0, ""),
+                    (MF_STRING | chk(self.s.provider == Provider::Groq), 43, "Online: Groq Whisper Large-v3 (free)"),
+                    (MF_STRING | chk(self.s.provider == Provider::Gemini), 44, "Online: Google Gemini (free)"),
+                    (MF_SEPARATOR, 0, ""),
+                    (MF_STRING, 45, gk),
+                    (MF_STRING, 46, mk),
+                ],
+                &format!("Engine: {eng}"),
+            );
+            sub(
+                m,
+                &[
+                    (MF_STRING | chk(!self.s.kruti), 50, "Unicode (Mangal, Kokila, Nirmala, Arial...)"),
+                    (MF_STRING | chk(self.s.kruti), 51, "Kruti Dev 010"),
+                ],
+                if self.s.kruti { "Hindi font: Kruti Dev 010" } else { "Hindi font: Unicode" },
+            );
+            sub(
+                m,
+                &[
+                    (MF_STRING | chk(self.s.typing == TypeMode::Auto), 60, "Auto (sabse sahi)"),
+                    (MF_STRING | chk(self.s.typing == TypeMode::Paste), 61, "Paste se"),
+                    (MF_STRING | chk(self.s.typing == TypeMode::Keys), 62, "Keys se"),
+                ],
+                "Likhne ka tareeka",
+            );
+            add(m, MF_SEPARATOR, 0, "");
+            add(m, MF_STRING, 20, if self.s.hidden { "Bubble dikhao" } else { "Bubble chhupao" });
+            add(m, MF_STRING | chk(startup_on()), 21, "Windows ke saath chalu karo");
+            add(m, MF_STRING, 22, "Mic settings kholo");
+            add(m, MF_STRING, 23, "Kaise use karein?");
+            add(m, MF_SEPARATOR, 0, "");
+            add(m, MF_STRING, 99, "BoloType band karo");
             m
+        }
+    }
+
+    /// Puts back the user's clipboard, unless they copied something since.
+    fn restore_clipboard(&mut self) {
+        self.clip_back_at = None;
+        if let Some(c) = self.clip_saved.take() {
+            if !keys::clip::changed_by_user() {
+                keys::clip::restore(self.main, &c);
+            }
+        }
+    }
+
+    fn set_engine(&mut self, e: EngineMode) {
+        let key_missing = match self.s.provider {
+            Provider::Groq => self.s.groq_key.is_empty(),
+            Provider::Gemini => self.s.gemini_key.is_empty(),
+        };
+        self.s.engine = e;
+        self.s.save();
+        if e != EngineMode::Offline && key_missing {
+            self.notify("Online key daalo", "Right-click > Engine > key daalo. Tab tak offline se likhega.");
         }
     }
 }
@@ -836,35 +1111,43 @@ fn popup_menu() {
             });
         }
         21 => set_startup(!startup_on()),
-        30 => {
+        40 => {
+            with(|a| a.set_engine(EngineMode::Offline));
+        }
+        41 => {
+            with(|a| a.set_engine(EngineMode::Online));
+        }
+        42 => {
+            with(|a| a.set_engine(EngineMode::Both));
+        }
+        43 | 44 => {
             with(|a| {
-                if a.s.online_key.is_empty() {
-                    a.notify("Pehle online key daalo", "Groq ki free key copy karo, phir menu mein \"Online key daalo\" dabao.");
-                } else {
-                    a.s.use_online = !a.s.use_online;
-                    a.s.save();
-                    a.notify("Online engine", if a.s.use_online { "ON: internet hoga toh Whisper se behtar likhega, nahi toh offline." } else { "OFF: sirf offline engine." });
+                a.s.provider = if cmd == 44 { Provider::Gemini } else { Provider::Groq };
+                let e = a.s.engine;
+                a.set_engine(e);
+            });
+        }
+        45 => key_dialog(Provider::Groq),
+        46 => key_dialog(Provider::Gemini),
+        50 | 51 => {
+            with(|a| {
+                a.s.kruti = cmd == 51;
+                a.s.save();
+                if a.s.kruti {
+                    a.notify("Kruti Dev 010", "Ab Hindi Kruti Dev ke hisaab se likhegi. Word mein font Kruti Dev 010 chuna hona chahiye.");
                 }
             });
         }
-        31 => {
-            let key = clipboard_text().unwrap_or_default();
-            let key = key.trim().to_string();
+        60..=62 => {
             with(|a| {
-                if key.len() >= 20 && !key.contains(char::is_whitespace) {
-                    a.s.online_key = key;
-                    a.s.use_online = true;
-                    a.s.save();
-                    a.notify("Online key save ho gayi", "Online engine ON hai. Internet hoga toh har sentence Whisper se behtar likha jaayega.");
-                } else {
-                    a.notify("Clipboard mein key nahi mili", "console.groq.com/keys se key banao, use copy karo (Ctrl+C), phir ye option dabao.");
-                }
+                a.s.typing = match cmd {
+                    61 => TypeMode::Paste,
+                    62 => TypeMode::Keys,
+                    _ => TypeMode::Auto,
+                };
+                a.s.save();
             });
         }
-        32 => unsafe {
-            MessageBoxW(null_mut(), w(ONLINE_HELP).as_ptr(), w("BoloType \u{2014} online engine").as_ptr(), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
-            ShellExecuteW(null_mut(), w("open").as_ptr(), w("https://console.groq.com/keys").as_ptr(), null(), null(), SW_SHOWNORMAL);
-        },
         22 => unsafe {
             ShellExecuteW(null_mut(), w("open").as_ptr(), w("ms-settings:privacy-microphone").as_ptr(), null(), null(), SW_SHOWNORMAL);
         },
@@ -984,7 +1267,20 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             });
             return 0;
         }
+        WM_RENDERFORMAT => {
+            keys::clip::render(wp as u32);
+            return 0;
+        }
+        WM_RENDERALLFORMATS => {
+            keys::clip::render_all(h);
+            return 0;
+        }
+        WM_ENDSESSION if wp != 0 && !is_bubble => {
+            with(|a| a.restore_clipboard());
+            return 0;
+        }
         WM_DESTROY if !is_bubble => {
+            with(|a| a.restore_clipboard());
             PostQuitMessage(0);
             return 0;
         }
@@ -1113,6 +1409,10 @@ pub fn run() {
             target_focus: null_mut(),
             last_app: null_mut(),
             in_menu: false,
+            use_paste: true,
+            clip_saved: None,
+            clip_back_at: None,
+            paste_wait: None,
             ended: false,
             typed: String::new(),
             want: String::new(),
@@ -1155,5 +1455,182 @@ pub fn run() {
         });
         let _ = tx.send(Cmd::Quit);
         log("exit");
+    }
+}
+
+// ---------------------------------------------------------------- the key box
+
+const KEY_CLASS: &str = "BoloTypeKey";
+const ID_EDIT: usize = 201;
+const ID_PASTE: usize = 202;
+const ID_HOW: usize = 203;
+const ID_SAVE: usize = 204;
+const ID_CANCEL: usize = 205;
+const ID_DEL: usize = 206;
+
+thread_local! {
+    static KEY_WIN: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
+    static KEY_BOX: RefCell<(Provider, HWND, Option<String>)> = const { RefCell::new((Provider::Groq, null_mut(), None)) };
+}
+
+fn edit_text(h: HWND) -> String {
+    unsafe {
+        let n = GetWindowTextLengthW(h);
+        let mut b = vec![0u16; n as usize + 1];
+        let got = GetWindowTextW(h, b.as_mut_ptr(), b.len() as i32);
+        String::from_utf16_lossy(&b[..got.max(0) as usize])
+    }
+}
+
+unsafe extern "system" fn key_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            // Enter and Esc come as IDOK and IDCANCEL.
+            let id = match wp & 0xFFFF {
+                1 => ID_SAVE,
+                2 => ID_CANCEL,
+                x => x,
+            };
+            let (p, edit) = KEY_BOX.with(|k| (k.borrow().0, k.borrow().1));
+            match id {
+                ID_PASTE => {
+                    if let Some(t) = clipboard_text() {
+                        SetWindowTextW(edit, w(t.trim()).as_ptr());
+                    }
+                    SetFocus(edit);
+                }
+                ID_HOW => {
+                    ShellExecuteW(null_mut(), w("open").as_ptr(), w(key_url(p)).as_ptr(), null(), null(), SW_SHOWNORMAL);
+                }
+                ID_SAVE | ID_DEL => {
+                    let key: String = if id == ID_DEL { String::new() } else { edit_text(edit).split_whitespace().collect() };
+                    if id == ID_SAVE && key.len() < 20 {
+                        MessageBoxW(h, w("Ye key poori nahi lag rahi. Poori key copy karke box mein Ctrl+V karo.").as_ptr(), w("BoloType").as_ptr(), MB_OK | MB_ICONWARNING);
+                        return 0;
+                    }
+                    KEY_BOX.with(|k| k.borrow_mut().2 = Some(key));
+                    DestroyWindow(h);
+                }
+                ID_CANCEL => {
+                    DestroyWindow(h);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(h);
+            0
+        }
+        WM_CTLCOLORSTATIC => GetStockObject(WHITE_BRUSH) as LRESULT,
+        0x0400 /* DM_GETDEFID */ => (ID_SAVE | 0x534B << 16) as LRESULT,
+        _ => DefWindowProcW(h, msg, wp, lp),
+    }
+}
+
+/// A small window to paste and save an online key.
+fn key_dialog(p: Provider) {
+    let (main, old) = match with(|a| (a.main, if p == Provider::Groq { a.s.groq_key.clone() } else { a.s.gemini_key.clone() })) {
+        Some(v) => v,
+        None => return,
+    };
+    let name = if p == Provider::Groq { "Groq (Whisper)" } else { "Google Gemini" };
+    // One box at a time.
+    let open = KEY_WIN.with(|k| k.get());
+    if !open.is_null() && unsafe { IsWindow(open) } != 0 {
+        unsafe { SetForegroundWindow(open) };
+        return;
+    }
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(key_proc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: GetStockObject(WHITE_BRUSH) as HBRUSH,
+            lpszClassName: w(KEY_CLASS).leak().as_ptr(),
+            hIcon: LoadIconW(hinst, 1 as _),
+            ..std::mem::zeroed()
+        };
+        RegisterClassExW(&wc); // fails harmlessly the second time
+        let dpi = GetDpiForWindow(main).max(96) as i32;
+        let s = |v: i32| v * dpi / 96;
+        let (ww, wh) = (s(520), s(330));
+        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let dlg = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
+            w(KEY_CLASS).as_ptr(),
+            w(&format!("BoloType \u{2014} {name} key")).as_ptr(),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            (sw - ww) / 2,
+            (sh - wh) / 2,
+            ww,
+            wh,
+            main, // owned by the app: a dictation waits instead of stopping while the box is in front
+            null_mut(),
+            hinst,
+            null(),
+        );
+        if dlg.is_null() {
+            return;
+        }
+        KEY_WIN.with(|k| k.set(dlg));
+        let font = CreateFontW(-s(15), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w("Segoe UI").as_ptr());
+        let ctl = |ex: u32, class: &str, text: &str, style: u32, x: i32, y: i32, cw: i32, ch: i32, id: usize| {
+            let c = CreateWindowExW(ex, w(class).as_ptr(), w(text).as_ptr(), WS_CHILD | WS_VISIBLE | style, s(x), s(y), s(cw), s(ch), dlg, id as _, hinst, null());
+            SendMessageW(c, WM_SETFONT, font as usize, 1);
+            c
+        };
+        ctl(0, "STATIC", key_help(p), 0, 16, 10, 488, 168, 0);
+        let edit = ctl(WS_EX_CLIENTEDGE, "EDIT", &old, WS_TABSTOP | ES_AUTOHSCROLL as u32, 16, 186, 488, 28, ID_EDIT);
+        ctl(0, "BUTTON", "Paste karo", WS_TABSTOP, 16, 226, 110, 32, ID_PASTE);
+        ctl(0, "BUTTON", "Key kaise le?", WS_TABSTOP, 134, 226, 120, 32, ID_HOW);
+        if !old.is_empty() {
+            ctl(0, "BUTTON", "Key hatao", WS_TABSTOP, 262, 226, 100, 32, ID_DEL);
+        }
+        ctl(0, "BUTTON", "Save", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 404, 226, 100, 32, ID_SAVE);
+        ctl(0, "BUTTON", "Cancel", WS_TABSTOP, 404, 264, 100, 28, ID_CANCEL);
+        KEY_BOX.with(|k| *k.borrow_mut() = (p, edit, None));
+        SetForegroundWindow(dlg);
+        SetFocus(edit);
+        SendMessageW(edit, 0x00B1 /* EM_SETSEL */, 0, -1);
+        // Its own message loop, until the box closes; the app keeps running through DispatchMessage.
+        let mut m: MSG = std::mem::zeroed();
+        while IsWindow(dlg) != 0 && GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(dlg, &m) == 0 {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+        KEY_WIN.with(|k| k.set(null_mut()));
+        if m.message == WM_QUIT {
+            PostQuitMessage(m.wParam as i32);
+        }
+        DeleteObject(font);
+    }
+    if let Some(key) = KEY_BOX.with(|k| k.borrow_mut().2.take()) {
+        with(|a| {
+            let gone = key.is_empty();
+            match p {
+                Provider::Groq => a.s.groq_key = key,
+                Provider::Gemini => a.s.gemini_key = key,
+            }
+            if !gone {
+                a.s.provider = p;
+                if a.s.engine == EngineMode::Offline {
+                    a.s.engine = EngineMode::Both;
+                }
+            }
+            a.s.save();
+            if gone {
+                a.notify("Key hata di", "Is engine ki key hata di gayi.");
+            } else {
+                a.notify(
+                    "Online key save ho gayi",
+                    &format!("Engine: Dono (Offline + {}). Right-click > Engine se badal sakte ho.", if p == Provider::Groq { "Groq" } else { "Gemini" }),
+                );
+            }
+        });
     }
 }

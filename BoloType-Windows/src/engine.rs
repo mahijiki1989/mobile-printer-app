@@ -43,7 +43,9 @@ impl Mode {
 
 pub enum Cmd {
     /// A new dictation. `fallback`: the language auto mode starts with ("hi" or "en").
-    Start { id: u32, mode: Mode, fallback: &'static str, online: Option<Online> },
+    /// `online`: the online engine, if on. `offline_text`: show the offline words (live); off in online-only mode,
+    /// where a sentence appears when the online engine answers (or with the offline words if it fails).
+    Start { id: u32, mode: Mode, fallback: &'static str, online: Option<Online>, offline_text: bool },
     /// The online engine's text for sentence `seg` (internal).
     Online { id: u32, gen: u32, seg: usize, text: Result<String, String> },
     /// Mono 16 kHz audio of dictation `id`.
@@ -74,6 +76,8 @@ pub enum Out {
     IdleOff { id: u32 },
     /// Only silence for the first seconds: the microphone may be blocked.
     Silent { id: u32 },
+    /// The user said "stop" / "रुक जाओ": listening ended; the last words are being finished.
+    VoiceStop { id: u32 },
     /// The dictation is over (after Stop, Cancel, IdleOff or an error).
     Ended { id: u32 },
 }
@@ -135,7 +139,10 @@ struct Dict<'a> {
     lang: &'static str,
     sess: Option<Session<'a>>,
     /// Final sentences (text, joined to the previous one without a space).
-    segs: Vec<(String, bool)>,
+    segs: Vec<Seg>,
+    offline_text: bool,
+    /// The user said a stop command.
+    voice_stop: bool,
     /// Changes when the sentences are thrown away (language switch), so late online answers are ignored.
     gen: u32,
     online: Option<Online>,
@@ -146,11 +153,18 @@ struct Dict<'a> {
     pending: usize,
     finishing: Option<Instant>,
     online_err: bool,
+    online_off_until: Option<Instant>,
     /// Words not final yet.
     partial: String,
     /// Audio kept while the language may still change (auto mode).
     audio: Vec<f32>,
     locked: bool,
+    /// Auto mode: the current session's recent audio (from session sample `recent_start`), so that a sentence said
+    /// in the other language can be heard again with that language's model.
+    recent: Vec<f32>,
+    recent_start: usize,
+    /// A sentence just committed, to check its language: (index, start s, end s).
+    check_seg: Option<(usize, f32, f32)>,
     sure: bool,
     next_check: usize,
     total: usize,
@@ -175,6 +189,88 @@ fn hindi_stops(t: &str) -> String {
         prev = Some(c);
     }
     out
+}
+
+struct Seg {
+    text: String,
+    /// Written without a space before it.
+    join: bool,
+    /// Shown: always with offline text on, else once the online engine answered (or failed).
+    ready: bool,
+    /// Ended with a stop command (taken out): take it out of the online answer too.
+    stop: bool,
+}
+
+/// Spoken commands that end the dictation, as normalized words. They count only said on their own: as the whole
+/// sentence, or after a pause (a comma or full stop before them), so "bus stop" or "खिड़की बंद करो" are just text.
+const STOP_WORDS: [&str; 16] = [
+    "stop", "स्टॉप", "स्टाप", "रुक जाओ", "रुको", "रुक जाइए", "रुक जाइये", "रुक जा", "बंद करो", "बस करो", "stop typing",
+    "स्टॉप टाइपिंग", "stop it", "band karo", "ruk jao", "रुक जाओ बस",
+];
+
+const CLAUSE_END: [char; 7] = [',', '.', '!', '?', '।', '॥', ';'];
+
+fn norm(s: &str) -> String {
+    s.chars()
+        .map(|c| if ".,!?।॥;:'\"-()".contains(c) { ' ' } else { c })
+        .collect::<String>()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_stop(clause: &str) -> bool {
+    let n = norm(clause);
+    !n.is_empty() && STOP_WORDS.contains(&n.as_str())
+}
+
+/// If the last clause of `text` is a stop command, the text before it.
+fn strip_stop(text: &str) -> Option<String> {
+    let t = text.trim_end_matches(|c: char| c.is_whitespace() || CLAUSE_END.contains(&c));
+    let (before, clause) = match t.rfind(CLAUSE_END) {
+        Some(i) => {
+            let c = t[i..].chars().next().unwrap();
+            (&t[..i + c.len_utf8()], &t[i + c.len_utf8()..])
+        }
+        None => ("", t),
+    };
+    if !is_stop(clause) {
+        return None;
+    }
+    Some(before.trim_end_matches(|c: char| c.is_whitespace() || c == ',' || c == ';').to_string())
+}
+
+/// The sentence ends with a stop command said after a short pause (or one that can only be a command, like "stop"
+/// after Hindi words): the text before it.
+fn paused_stop(w: &[Word], text: &str) -> Option<String> {
+    let n = w.len();
+    for k in 1..=3.min(n.saturating_sub(1)) {
+        let tail: Vec<&str> = w[n - k..].iter().map(|w| w.text.as_str()).collect();
+        let cmd = norm(&tail.join(" "));
+        if !STOP_WORDS.contains(&cmd.as_str()) {
+            continue;
+        }
+        let gap = w[n - k].start - w[n - k - 1].end;
+        let hindi_before = w[..n - k].iter().any(|w| w.text.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c)));
+        let sure = matches!(cmd.as_str(), "रुक जाओ" | "रुक जाइए" | "रुक जाइये" | "stop typing" | "स्टॉप टाइपिंग" | "स्टॉप" | "स्टाप")
+            || (cmd == "stop" && hindi_before);
+        if gap >= 0.3 || sure {
+            // Cut the text before the last k words.
+            let words: Vec<&str> = text.split_whitespace().collect();
+            let mut keep = words.len();
+            let mut left = k;
+            while keep > 0 && left > 0 {
+                keep -= 1;
+                if !norm(words[keep]).is_empty() {
+                    left -= 1;
+                }
+            }
+            let t = words[..keep].join(" ");
+            return Some(t.trim_end_matches([',', ';', ' ']).to_string());
+        }
+    }
+    None
 }
 
 fn session<'a>(eng: &'a Engine, lang: &str) -> Result<Session<'a>, String> {
@@ -211,11 +307,26 @@ impl<'a> Dict<'a> {
         for e in events {
             match e {
                 Event::Commit(w) => {
-                    let (t, join) = self.words(&w);
-                    if t.is_empty() || drop_commits {
+                    let (mut t, join) = self.words(&w);
+                    if t.is_empty() || drop_commits || self.voice_stop {
                         continue;
                     }
-                    self.segs.push((t, join));
+                    // "... रुक जाओ": the command is not written, and listening ends.
+                    let mut stop = false;
+                    if let Some(rest) = strip_stop(&t).or_else(|| paused_stop(&w, &t)) {
+                        self.voice_stop = true;
+                        stop = true;
+                        t = rest;
+                        if t.is_empty() {
+                            committed = true;
+                            continue;
+                        }
+                    }
+                    let ready = self.offline_text || self.online.is_none() || self.online_off();
+                    self.segs.push(Seg { text: t, join, ready, stop });
+                    if self.auto && self.locked {
+                        self.check_seg = Some((self.segs.len() - 1, w.first().map_or(0.0, |w| w.start), w.last().map_or(0.0, |w| w.end)));
+                    }
                     committed = true;
                     let start = w.first().map(|w| w.start).unwrap_or(0.0);
                     let end = w.last().map(|w| w.end).unwrap_or(0.0);
@@ -247,7 +358,11 @@ impl<'a> Dict<'a> {
 
     fn fin(&self) -> String {
         let mut s = String::new();
-        for (t, join) in &self.segs {
+        for sg in &self.segs {
+            if !sg.ready {
+                break; // keep the order: later sentences wait for this one
+            }
+            let (t, join) = (&sg.text, sg.join);
             if t.is_empty() {
                 continue;
             }
@@ -264,7 +379,8 @@ impl<'a> Dict<'a> {
     fn send_online(&mut self, seg: usize, start_s: f32, end_s: f32) {
         let Some(cfg) = self.online.clone() else { return };
         let end = (((end_s + 0.35) * RATE as f32) as usize).min(self.sess_len);
-        if end <= self.cut {
+        if end <= self.cut || self.online_off() {
+            self.segs[seg].ready = true;
             return;
         }
         let start = (((start_s - 0.3).max(0.0) * RATE as f32) as usize).clamp(self.cut, end);
@@ -275,11 +391,12 @@ impl<'a> Dict<'a> {
         let audio: Vec<f32> = self.sess_audio.drain(..take).collect();
         self.cut = end;
         if audio.len() < RATE * 3 / 10 {
+            self.segs[seg].ready = true;
             return;
         }
         self.pending += 1;
         let (id, gen, lang, me) = (self.id, self.gen, self.lang, self.me.clone());
-        let hint = self.segs[seg].0.clone();
+        let hint = self.segs[seg].text.clone();
         std::thread::spawn(move || {
             let text = online::transcribe(&cfg, &audio, lang, &hint);
             let _ = me.send(Cmd::Online { id, gen, seg, text });
@@ -294,17 +411,31 @@ impl<'a> Dict<'a> {
         self.pending = self.pending.saturating_sub(1);
         match text {
             Ok(t) => {
+                let lang = self.lang;
                 let Some(s) = self.segs.get_mut(seg) else { return };
+                s.ready = true;
                 let mut t = t.trim().to_string();
-                if self.lang == "hi" {
+                if lang == "hi" {
                     t = hindi_stops(&t);
                 }
-                // Whisper can invent words from noise: keep the offline text if the answer is empty or far longer.
-                if !t.is_empty() && t.chars().count() <= s.0.chars().count() * 3 + 20 {
-                    s.0 = t;
+                // A stop command said at the end of the sentence is not written.
+                if s.stop {
+                    if let Some(rest) = strip_stop(&t) {
+                        t = rest;
+                    }
+                }
+                // The online engine can invent words from noise: keep the offline text if the answer is empty or far
+                // longer.
+                if !t.is_empty() && t.chars().count() <= s.text.chars().count() * 3 + 20 {
+                    s.text = t;
                 }
             }
             Err(e) => {
+                if let Some(s) = self.segs.get_mut(seg) {
+                    s.ready = true;
+                }
+                // Offline text for a while: no waiting for answers that would fail too.
+                self.online_off_until = Some(Instant::now() + Duration::from_secs(30));
                 if !self.online_err {
                     self.online_err = true;
                     out(Out::OnlineError { id: self.id, message: e });
@@ -314,9 +445,21 @@ impl<'a> Dict<'a> {
         self.send_text(out);
     }
 
+    fn online_off(&self) -> bool {
+        self.online_off_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// Everything is shown, answered by the online engine or not.
+    fn flush_all(&mut self, out: &dyn Fn(Out)) {
+        for s in &mut self.segs {
+            s.ready = true;
+        }
+        self.send_text(out);
+    }
+
     fn text(&self) -> String {
         let fin = self.fin();
-        let p = self.partial.trim();
+        let p = if self.offline_text { self.partial.trim() } else { "" };
         if p.is_empty() {
             fin
         } else if fin.is_empty() {
@@ -355,6 +498,15 @@ impl<'a> Dict<'a> {
         if !self.locked {
             self.audio.extend_from_slice(x);
         }
+        if self.auto {
+            self.recent.extend_from_slice(x);
+            // Keep at most 60 s.
+            if self.recent.len() > RATE * 60 {
+                let d = self.recent.len() - RATE * 60;
+                self.recent.drain(..d);
+                self.recent_start += d;
+            }
+        }
         if self.online.is_some() {
             self.sess_audio.extend_from_slice(x);
         }
@@ -363,6 +515,7 @@ impl<'a> Dict<'a> {
             self.sess_len += x.len();
             self.handle(ev, false);
         }
+        self.check_lang(out);
         if !self.locked {
             if let Some(&(at, p)) = CHECKS.get(self.next_check) {
                 if self.voiced >= at {
@@ -379,12 +532,75 @@ impl<'a> Dict<'a> {
                     self.sess_len = 0;
                     self.sess_audio.clear();
                     self.cut = 0;
+                    self.recent.clear();
+                    self.recent_start = 0;
                 }
                 Err(e) => out(Out::Error { id: self.id, message: e }),
             }
         }
+        // "रुक जाओ" said by itself, then half a second of quiet: stop without waiting for the sentence end.
+        if !self.voice_stop && self.quiet >= RATE * 7 / 10 && is_stop(&self.partial) {
+            self.voice_stop = true;
+            self.partial.clear();
+        }
         self.send_text(out);
         self.quiet < IDLE_OFF
+    }
+
+    /// Auto mode, once the language is set: a sentence said in the other language is heard again with that
+    /// language's model, which then goes on listening.
+    fn check_lang(&mut self, out: &dyn Fn(Out)) {
+        let Some((seg, start_s, end_s)) = self.check_seg.take() else { return };
+        let a = ((start_s - 0.15).max(0.0) * RATE as f32) as usize;
+        let b = ((end_s + 0.1) * RATE as f32) as usize;
+        if a < self.recent_start || b <= a {
+            return;
+        }
+        let (ia, ib) = (a - self.recent_start, (b - self.recent_start).min(self.recent.len()));
+        if ib <= ia || ib - ia < RATE * 6 / 5 {
+            return; // too short to tell
+        }
+        let r = self.eng.lid.detect(&self.recent[ia..ib], &["hi", "en"]);
+        let Some((c, p)) = r else { return };
+        let code = if c.starts_with("en") { "en" } else { "hi" };
+        if code == self.lang || p < 0.8 {
+            // Same language: the audio before this sentence is no longer needed.
+            let keep_from = ia.min(self.recent.len());
+            self.recent.drain(..keep_from);
+            self.recent_start += keep_from;
+            return;
+        }
+        let tail = self.recent[ia..].to_vec();
+        // Sentences before this one keep their text; this one and later are heard again.
+        for s in &mut self.segs {
+            s.ready = true;
+        }
+        self.segs.truncate(seg);
+        self.gen += 1;
+        self.pending = 0;
+        self.partial.clear();
+        self.lang = code;
+        out(Out::Lang { id: self.id, lang: code });
+        match session(self.eng, code) {
+            Ok(mut s) => {
+                if self.online.is_some() {
+                    self.sess_audio = tail.clone();
+                }
+                self.cut = 0;
+                let ev = s.push(&tail);
+                self.sess_len = tail.len();
+                self.recent = tail;
+                self.recent_start = 0;
+                self.sess = Some(s);
+                self.handle(ev, false);
+                // The sentence heard again is in this language now: no second check.
+                self.check_seg = None;
+            }
+            Err(e) => {
+                self.sess = None;
+                out(Out::Error { id: self.id, message: e });
+            }
+        }
     }
 
     /// Auto mode: switch when tinylid is sure enough; lock the language when sure, or at the last check.
@@ -399,6 +615,8 @@ impl<'a> Dict<'a> {
         if (confident || guess) && code != self.lang {
             self.lang = code;
             self.segs.clear();
+            // The audio is heard again in the new language: a stop command in it sets this again.
+            self.voice_stop = false;
             self.gen += 1;
             self.pending = 0;
             self.partial.clear();
@@ -406,6 +624,9 @@ impl<'a> Dict<'a> {
                 self.sess_audio = self.audio.clone();
             }
             self.cut = 0;
+            self.recent = self.audio.clone();
+            self.recent_start = 0;
+            self.check_seg = None;
             out(Out::Lang { id: self.id, lang: code });
             match session(self.eng, code) {
                 Ok(mut s) => {
@@ -471,9 +692,10 @@ pub fn run(rx: Receiver<Cmd>, me: Sender<Cmd>, out: impl Fn(Out)) {
     let out = &out as &dyn Fn(Out);
     let mut cur: Option<Dict> = None;
     loop {
-        // A finished dictation waits up to 6 s for the online engine's last answers.
-        if cur.as_ref().is_some_and(|d| d.finishing.is_some_and(|t| d.pending == 0 || t.elapsed() > Duration::from_secs(6))) {
-            let d = cur.take().unwrap();
+        // A finished dictation waits for the online engine's last answers (they time out in 12-15 s).
+        if cur.as_ref().is_some_and(|d| d.finishing.is_some_and(|t| d.pending == 0 || t.elapsed() > Duration::from_secs(16))) {
+            let mut d = cur.take().unwrap();
+            d.flush_all(out);
             out(Out::Ended { id: d.id });
         }
         let c = match rx.recv_timeout(Duration::from_millis(250)) {
@@ -488,8 +710,9 @@ pub fn run(rx: Receiver<Cmd>, me: Sender<Cmd>, out: impl Fn(Out)) {
                     d.online_text(gen, seg, text, out);
                 }
             }
-            Cmd::Start { id, mode, fallback, online } => {
-                if let Some(d) = cur.take() {
+            Cmd::Start { id, mode, fallback, online, offline_text } => {
+                if let Some(mut d) = cur.take() {
+                    d.flush_all(out);
                     out(Out::Ended { id: d.id });
                 }
                 let lang = match mode {
@@ -513,6 +736,8 @@ pub fn run(rx: Receiver<Cmd>, me: Sender<Cmd>, out: impl Fn(Out)) {
                     lang,
                     sess,
                     segs: Vec::new(),
+                    offline_text: offline_text || online.is_none(),
+                    voice_stop: false,
                     gen: 0,
                     online,
                     me: me.clone(),
@@ -521,9 +746,13 @@ pub fn run(rx: Receiver<Cmd>, me: Sender<Cmd>, out: impl Fn(Out)) {
                     pending: 0,
                     finishing: None,
                     online_err: false,
+                    online_off_until: None,
                     partial: String::new(),
                     audio: Vec::new(),
                     locked: mode != Mode::Auto,
+                    recent: Vec::new(),
+                    recent_start: 0,
+                    check_seg: None,
                     sure: false,
                     next_check: 0,
                     total: 0,
@@ -536,7 +765,12 @@ pub fn run(rx: Receiver<Cmd>, me: Sender<Cmd>, out: impl Fn(Out)) {
             }
             Cmd::Audio { id, samples } => {
                 if let Some(d) = cur.as_mut().filter(|d| d.id == id && d.finishing.is_none()) {
-                    if !d.push(&samples, out) {
+                    let go_on = d.push(&samples, out);
+                    if d.voice_stop {
+                        out(Out::VoiceStop { id });
+                        d.finish(out);
+                        d.finishing = Some(Instant::now());
+                    } else if !go_on {
                         d.finish(out);
                         out(Out::IdleOff { id });
                         d.finishing = Some(Instant::now());
@@ -559,5 +793,24 @@ pub fn run(rx: Receiver<Cmd>, me: Sender<Cmd>, out: impl Fn(Out)) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::strip_stop;
+    #[test]
+    fn stops() {
+        assert_eq!(strip_stop("रुक जाओ").as_deref(), Some(""));
+        assert_eq!(strip_stop("रुक जाओ ।").as_deref(), Some(""));
+        assert_eq!(strip_stop("Stop.").as_deref(), Some(""));
+        assert_eq!(strip_stop("कल सुबह मिलते हैं, स्टॉप").as_deref(), Some("कल सुबह मिलते हैं"));
+        assert_eq!(strip_stop("मैं घर जा रहा हूँ। रुको।").as_deref(), Some("मैं घर जा रहा हूँ।"));
+        assert_eq!(strip_stop("हाँ,रुको").as_deref(), Some("हाँ"));
+        assert_eq!(strip_stop("I will wait at the bus stop."), None);
+        assert_eq!(strip_stop("खिड़की बंद करो।"), None);
+        assert_eq!(strip_stop("please don't stop"), None);
+        assert_eq!(strip_stop("बस"), None);
+        assert_eq!(strip_stop("नमस्ते"), None);
     }
 }

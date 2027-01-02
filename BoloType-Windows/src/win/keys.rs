@@ -116,7 +116,18 @@ pub fn minimized(h: HWND) -> bool {
 
 /// A modifier key is down: typed letters would become shortcuts, so typing waits.
 pub fn modifiers_down() -> bool {
-    [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].iter().any(|&k| unsafe { GetAsyncKeyState(k as i32) } as u16 & 0x8000 != 0)
+    [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_SHIFT].iter().any(|&k| unsafe { GetAsyncKeyState(k as i32) } as u16 & 0x8000 != 0)
+}
+
+/// Ctrl+V.
+pub fn send_paste() -> bool {
+    let v = [
+        key(VK_CONTROL, 0, 0),
+        key(0x56, 0, 0),
+        key(0x56, 0, KEYEVENTF_KEYUP),
+        key(VK_CONTROL, 0, KEYEVENTF_KEYUP),
+    ];
+    unsafe { SendInput(v.len() as u32, v.as_ptr(), std::mem::size_of::<INPUT>() as i32) == v.len() as u32 }
 }
 
 fn key(vk: u16, scan: u16, flags: u32) -> INPUT {
@@ -148,4 +159,178 @@ pub fn send(erase: usize, text: &str) -> bool {
         }
     }
     ok
+}
+
+/// The clipboard, saved while dictation pastes through it, and put back after.
+pub mod clip {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{GlobalFree, HWND};
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::*;
+
+    pub type Saved = Vec<(u32, Vec<u8>)>;
+
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::Mutex;
+
+    /// The text being pasted: given to the app only when it asks (delayed rendering), so we know it took it.
+    static PASTE: Mutex<String> = Mutex::new(String::new());
+    static TAKEN: AtomicBool = AtomicBool::new(true);
+    /// The clipboard's sequence number after our last change: another one means the user copied something.
+    static OUR_SEQ: AtomicU32 = AtomicU32::new(0);
+
+    pub fn taken() -> bool {
+        TAKEN.load(Ordering::SeqCst)
+    }
+
+    /// The clipboard was changed by someone else since we last put text on it.
+    pub fn changed_by_user() -> bool {
+        unsafe { GetClipboardSequenceNumber() != OUR_SEQ.load(Ordering::SeqCst) }
+    }
+
+    fn utf16z(text: &str) -> Vec<u8> {
+        let mut u: Vec<u8> = Vec::with_capacity(text.len() * 2 + 2);
+        for c in text.encode_utf16().chain(std::iter::once(0)) {
+            u.extend_from_slice(&c.to_le_bytes());
+        }
+        u
+    }
+
+    /// WM_RENDERFORMAT: an app asks for the text (the clipboard is open by it).
+    pub fn render(format: u32) {
+        if format != 13 {
+            return;
+        }
+        let t = PASTE.lock().map(|t| t.clone()).unwrap_or_default();
+        unsafe {
+            put(13, &utf16z(&t));
+            OUR_SEQ.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
+        }
+        TAKEN.store(true, Ordering::SeqCst);
+    }
+
+    /// WM_RENDERALLFORMATS: we are going away while owning the clipboard.
+    pub fn render_all(owner: HWND) {
+        unsafe {
+            if OpenClipboard(owner) != 0 {
+                if GetClipboardOwner() == owner {
+                    render(13);
+                }
+                CloseClipboard();
+            }
+        }
+    }
+
+    /// OLE's private formats point into the program that copied: saved as bytes they would break.
+    fn skip(f: u32) -> bool {
+        if matches!(f, 2 | 3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8E) {
+            return true; // GDI handles, not memory: their data is also offered as memory formats (CF_DIB, ...)
+        }
+        if f < 0xC000 {
+            return false;
+        }
+        let mut b = [0u16; 128];
+        let n = unsafe { GetClipboardFormatNameW(f, b.as_mut_ptr(), b.len() as i32) };
+        let name = String::from_utf16_lossy(&b[..n.max(0) as usize]);
+        matches!(name.as_str(), "DataObject" | "Ole Private Data" | "OwnerLink" | "ObjectLink" | "Link Source" | "Embed Source" | "Object Descriptor" | "Link Source Descriptor" | "Embedded Object")
+    }
+
+    fn open(owner: HWND) -> bool {
+        for _ in 0..20 {
+            if unsafe { OpenClipboard(owner) } != 0 {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Everything on the clipboard that is plain memory (text, files, pictures as DIB, HTML, ...).
+    pub fn save(owner: HWND) -> Option<Saved> {
+        if !open(owner) {
+            return None;
+        }
+        let mut out = Vec::new();
+        unsafe {
+            let mut f = EnumClipboardFormats(0);
+            while f != 0 {
+                if !skip(f) {
+                    let h = GetClipboardData(f);
+                    if !h.is_null() {
+                        let n = GlobalSize(h as _);
+                        let p = GlobalLock(h as _) as *const u8;
+                        if !p.is_null() && n > 0 && n < 256 << 20 {
+                            out.push((f, std::slice::from_raw_parts(p, n).to_vec()));
+                        }
+                        if !p.is_null() {
+                            GlobalUnlock(h as _);
+                        }
+                    }
+                }
+                f = EnumClipboardFormats(f);
+            }
+            CloseClipboard();
+        }
+        Some(out)
+    }
+
+    unsafe fn put(f: u32, data: &[u8]) {
+        let h = GlobalAlloc(GMEM_MOVEABLE, data.len().max(1));
+        if h.is_null() {
+            return;
+        }
+        let p = GlobalLock(h) as *mut u8;
+        if !p.is_null() {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            GlobalUnlock(h);
+        }
+        if SetClipboardData(f, h as _).is_null() {
+            GlobalFree(h);
+        }
+    }
+
+    pub fn restore(owner: HWND, saved: &Saved) {
+        if !open(owner) {
+            return;
+        }
+        unsafe {
+            EmptyClipboard();
+            for (f, d) in saved {
+                put(*f, d);
+            }
+            CloseClipboard();
+            OUR_SEQ.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
+        }
+    }
+
+    /// Puts `text` on the clipboard, kept out of the clipboard history (Win+V) and the cloud clipboard.
+    pub fn set_text(owner: HWND, text: &str) -> bool {
+        if !open(owner) {
+            return false;
+        }
+        if let Ok(mut t) = PASTE.lock() {
+            *t = text.to_string();
+        }
+        TAKEN.store(false, Ordering::SeqCst);
+        unsafe {
+            EmptyClipboard();
+            SetClipboardData(13, null_mut()); // CF_UNICODETEXT, given on WM_RENDERFORMAT
+            let name = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+            let ex = RegisterClipboardFormatW(name("ExcludeClipboardContentFromMonitorProcessing").as_ptr());
+            let hist = RegisterClipboardFormatW(name("CanIncludeInClipboardHistory").as_ptr());
+            let cloud = RegisterClipboardFormatW(name("CanUploadToCloudClipboard").as_ptr());
+            if ex != 0 {
+                put(ex, &[0]);
+            }
+            if hist != 0 {
+                put(hist, &0u32.to_le_bytes());
+            }
+            if cloud != 0 {
+                put(cloud, &0u32.to_le_bytes());
+            }
+            CloseClipboard();
+            OUR_SEQ.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
+        }
+        true
+    }
 }
